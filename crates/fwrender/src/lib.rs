@@ -33,13 +33,17 @@ mod boxdraw;
 mod boxdraw_table;
 mod catalog;
 mod cpu;
+#[cfg(any(windows, target_os = "linux"))]
+mod event;
 mod font;
 mod frame;
 pub mod spirv;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod vk;
 #[cfg(windows)]
 pub mod win;
+#[cfg(target_os = "linux")]
+pub mod wl;
 
 pub use atlas::{Atlas, GlyphKey, GlyphPart, Metrics, Rasterizer, TestRasterizer, BOLD, ITALIC};
 pub use catalog::{
@@ -47,5 +51,7 @@ pub use catalog::{
     JETBRAINS_MONO_LICENSE,
 };
 pub use cpu::{blend, CpuRenderer};
+#[cfg(any(windows, target_os = "linux"))]
+pub use event::Edge;
 pub use font::{default_fallbacks, system_font_dir, FontFile, FontRasterizer, Sharpening};
 pub use frame::{CellInstance, Frame, Highlight, Palette, STRIKE, UNDERLINE};

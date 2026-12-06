@@ -8,6 +8,12 @@
 > [`compute.md`](compute.md), each with a source. Competitors across the whole
 > suite (atrium + rationale + foldwave) are in
 > [competitive-landscape.md](https://github.com/nativelite/ops/blob/main/roadmap/competitive-landscape.md) in nativelite/ops.
+>
+> A review of foldwave as built on 2026-11-16, and a proposed direction for after
+> M5 (what "best" means once the §4 targets are met, experiments E7 to E16, and
+> the founder decisions they need), is in [`philosophy.md`](philosophy.md). The
+> founder accepted its direction, Linux first (§11 rows 23 and 24); the rest of
+> it is a proposal.
 
 ## 1. The idea
 
@@ -2692,6 +2698,279 @@ take the ship down.
   headless where the agent documents it — now backed by a measured 13×—14×
   throughput margin as well as the absence of the coalescing tick above.
 
+**Linux: the first build and the first numbers (2026-11-16, §11 row 24).**
+The whole workspace was built on Linux for the first time, with the ten engine
+repositories checked out beside it (`ansi-rs`, `vterm-rs`, `pty-rs`,
+`panelog-rs`, `glyphs-rs`, `json-rs`, `abus`, `ipc`, `tmuxproto`,
+`uwidth-rs`).
+
+| Crate | Builds on Linux | Tests on Linux |
+| --- | --- | --- |
+| the ten engine crates | yes | 389 pass, 0 fail (their own suites) |
+| `resmon` | yes, with its new Linux backend | 74 pass |
+| `fwbench`, `fwprobe` | yes | 109 and 12 pass, after one fix (below) |
+| `fwrender` | yes: frame, atlas, CPU renderer | 30 pass; the Vulkan backend and the window are Windows-only |
+| `fwcuda` | yes | 7 pass (no CUDA driver there) |
+| `fwterm` | not at first: it stopped at `fwrender::win`, the Win32 window. **Yes since the Wayland window, the same day** (below) | 165 pass since 2026-11-18 (155 at first, with 12 failing on Windows paths and shells; below) |
+
+So what stood between foldwave and a Linux window was the window itself and
+the parts of `fwterm` that call Win32 directly. The engine underneath
+already ran.
+
+- **One Linux bug found and fixed.** `fwbench compose --log single` wrote its
+  4 KiB record header from a plain `Vec`. Windows took it; Linux refuses a
+  direct write from an address that is not sector-aligned (`EINVAL`). The
+  header is now an aligned block (`compose.rs`, `SharedLog`). The log writer
+  itself (`panelog`) was not affected: its tests and the runs below pass.
+- **The numbers below are not the reference machine.** They are single runs
+  on a 4-CPU cloud virtual machine (Xeon at 2.1 GHz, ext4 on a virtual disk,
+  Linux 6.18), release build, `fwbench`. They show that each leg works on
+  Linux and roughly where it stands; none is a §4 claim.
+
+| Measure (`fwbench` mode) | Linux, this machine | Windows, reference machine |
+| --- | --- | --- |
+| Transport, one pane, pty (`flood`) | 71.5 MiB/s | 17.2 (built-in console host) |
+| Transport, 4 panes, pty | 178.7 MiB/s | 65.4 |
+| Transport, one pane, pipe | 1,581 MiB/s | 238.9 (generator-bound there) |
+| Transport, 4 panes, pipe | 7,078 MiB/s | 818.2 |
+| Key echo through a shell, 25 ms between keys, n = 1,000 (`echo`) | p50 0.19, p99 0.69 ms | p50 0.13, p99 4.37 ms (idle, E5) |
+| Key echo, no gap between keys, n = 1,000 | p50 0.03, p99 0.07 ms | p50 15.52 ms (the console's tick) |
+| Key echo while 4 pty panes flood, n = 600 (`combined`) | p50 0.07, p99 1.24 ms | — |
+| Full emulation, one thread (`parse`) | 228.2 MiB/s | 208.2 |
+| Full emulation, 4 threads | 875.4 MiB/s (218.8 each) | 436.3 on 4 P-cores (before spans) |
+| Durable write-through, 1 MiB appends, one in flight (`disk`) | 606 MiB/s, p99 2.3 ms | ≈1,800 sustained, p99 ≈1.1 ms |
+| Composed pipeline, 4 panes, 1 parsed, flat out (`compose`) | 453.5 MiB/s | 1,312–2,429 (16 panes) |
+| Composed at 17 MiB/s a pane | 86 % of pane time idle | ~92 % idle |
+| Kill mid-append, 3 kills (`replay`) | exact prefix, no torn tail, every time | the same (E6) |
+| History, 4 GiB: open; jump p99; rebuild p99 (`history`) | 23.5 ms; 0.117 ms; 7.44 ms | 40 ms at 16 GiB; 0.172; 6.94 |
+
+What they say:
+
+- **Linux has no coalescing tick.** Keys sent back to back echo in 0.03 ms;
+  through Windows' built-in console host they wait out a ≈15 ms tick (above).
+  The p99 < 5 ms target is met on a plain pty with nothing bundled.
+- **Pipes beat a pty by about 22× on Linux too** (1,581 against 71.5 MiB/s for
+  one pane). A pty is the kernel's, but each write still goes through the line
+  discipline and a worker thread ([`compute.md`](compute.md), "Linux"); the
+  noise guard saw that worker as ≈1 core of "other processes" during every pty
+  flood. So the two-lane decision (§11 row 6: agents over pipes where they
+  document it) holds on Linux for the same reason, and a pty pane still
+  carries about four times the per-pane target (17.1 MiB/s).
+- **Durability carries over.** `O_DIRECT` with `O_DSYNC` gave exact prefixes
+  after each kill, as write-through does on Windows.
+- **Not measured:** anything with a window (frames, key to photon), a real
+  disk, a hybrid CPU, 16 panes (the machine has 4 CPUs), and `panelog`'s write
+  rate with checkpoints, which read 96 MiB/s in the history run and wants a
+  proper A/B before it means anything.
+
+**The Wayland window, and fwterm on Linux (2026-11-16, §11 row 25).** Built
+the same day as the first Linux build, in `fwrender::wl`
+([`wl/`](../crates/fwrender/src/wl)):
+
+- **Wayland is spoken by nativelite's own client library, and the keyboard
+  read by its own keymap library** (2026-11-16, later the same day; row 25):
+  [`nativelite-wayland`](https://github.com/nativelite/wayland-rs) and
+  [`nativelite-xkb`](https://github.com/nativelite/xkb-rs), both on the
+  standard library alone. The first cut, hours earlier, loaded the system's
+  `libwayland-client` through hand-written bindings; that file (`wl/sys.rs`)
+  is gone. `ldd fwterm` now lists libc and nothing else.
+- **`wl::Window` has `win::Window`'s method names and reports the same
+  `Event` type** (now `fwrender/src/event.rs`, shared), so a caller is written
+  once. Events are pulled from the connection one at a time; there are no
+  callbacks and no raw pointers, and the window is ordinary safe Rust but for
+  two calls (`ppoll`, to sleep on the compositor and a waker together, and
+  `memfd_create`). One thread owns the window; a `Waker` is a socket pair.
+- **Keys go through the compositor's own keymap.** `nativelite-xkb` reads the
+  keymap text the compositor sends and says what each key types under the
+  layout and modifiers in force, with dead keys and Compose sequences from
+  the locale's Compose file. A letter or digit key takes the virtual-key code
+  of what it types, as on Windows (the key at Q's place on a French keyboard
+  is the A key to a shortcut); other keys take their place's (`wl/keys.rs`).
+  A held key repeats on our own clock, as Wayland leaves that to the client.
+- **`wl::CpuPresenter`** shows the CPU renderer's frames through shared memory
+  (`wl_shm`, `memfd`), reusing buffers as the compositor releases them.
+- **GPU frames reach the window as dmabufs, without Vulkan's own surface**
+  (2026-11-18). Vulkan's Wayland surface (`VK_KHR_wayland_surface`) takes
+  the C library's `wl_display`, and the driver calls that library on it, so
+  with our own library there is nothing to hand it. Instead:
+  - `VkRenderer::exporting` draws into three ordinary images of its own,
+    laid out row by row, whose memory leaves the process as dmabufs
+    (`VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf`). There is
+    no swapchain: each draw asks a `FrameSink` for a free image, draws into
+    it, waits for the GPU to finish, and hands it over.
+  - `wl::GpuFrames` is that sink: it asks the compositor what it takes
+    (`zwp_linux_dmabuf_v1`, in [`wl/linux_dmabuf.rs`](../crates/fwrender/src/wl/linux_dmabuf.rs),
+    generated by `nativelite-wayland`'s scanner from the protocol's XML),
+    gives it each image once, and attaches whichever holds the new frame.
+    An image comes free when the compositor releases it, which is also what
+    holds the renderer back when it draws faster than the screen shows.
+  - `VkWindow::try_new` puts the two together, and hands the window back
+    when the driver cannot export or the compositor refuses, so fwterm falls
+    back to the CPU renderer and says so. Everything a compositor can refuse
+    is asked for before a frame is drawn.
+  - **Half of this has run and half has not.** The Wayland half is checked
+    against a real compositor (below). The Vulkan half, about sixty lines
+    around `vkGetMemoryFdKHR`, has never produced a frame: the machine this
+    was written on has no graphics device and its kernel no dmabuf support,
+    so the software driver lists the extensions and then fails to allocate.
+    The first run on a machine with a GPU is the test.
+  - Not built: pacing by the compositor's frame callbacks (the release of
+    images is the only brake today), and a tiled layout chosen through
+    `VK_EXT_image_drm_format_modifier`, which a GPU draws into faster than
+    rows.
+- **`fwterm` builds and runs on Linux.** With the window's names matching,
+  turning its whole `app` on left nine compile errors, in four places that
+  are Windows' own (a console check, a process flag, the uninstaller's
+  clean-up, the console host choice), each now behind `cfg(windows)`. Its
+  folder is `$XDG_DATA_HOME/foldwave`, else `~/.local/share/foldwave`
+  (`logstore::user_base`; a proposal), and its default shell `$SHELL`, else
+  `/bin/sh`.
+- **`fwbench render` runs on Linux**, with the built-in JetBrains Mono.
+
+Checked on that machine against a real compositor (weston 13, headless) and
+Mesa's software Vulkan driver (llvmpipe), after the move to nativelite's own
+libraries:
+
+| Check | Result |
+| --- | --- |
+| A window opens, sleeps, is woken from another thread, resizes | pass (3 tests) |
+| CPU frames reach the compositor; buffers are reused; a presenter outlives its window | pass |
+| A keymap as a compositor sends it: what keys type, with Shift, Control and Alt; a Compose sequence; no keymap at all | pass (4 tests, no compositor needed) |
+| Vulkan off screen against the CPU reference, pixel for pixel | 21,037 pixels, largest channel difference 0 |
+| GPU frames, the Wayland half, on a compositor with dmabuf support (weston's GL renderer): frames backed by files stand in for the GPU's | negotiated, created, shown in turn (`[0, 1, 0, 1, …]`), released and reused, rebuilt at a new size; no protocol error (1 test) |
+| The same on a compositor without dmabuf support | an error, and the window goes on showing CPU frames |
+| A Vulkan window where the driver cannot export (this machine) | refused as unsupported, the window handed back; fwterm falls back and says so |
+| An exporting renderer's frames against the CPU reference | **not run**: skipped, the driver cannot export here |
+| `fwbench render`, CPU, 900x500 | 128 fps at 2 MiB/s of output; idle draws 0 frames at 0.00 % of a core |
+| `fwterm` with `--backend cpu`, and with `vulkan` falling back, a shell printing 20,000 lines | both exit 0 |
+| `fwterm --panes 4` with defaults (pane hosts, ptys, logs) | exit 0; four logs with checkpoints, line index and signatures, a marker line found in each; no process left behind |
+| The two libraries' own suites on that machine | `nativelite-wayland` 51 pass, `nativelite-xkb` 64 pass |
+| The Windows build | still type-checks, tests included (`x86_64-pc-windows-gnu`) |
+| With no compositor | the window tests skip and pass |
+
+**Seen, typed into, and four bugs found by it (2026-11-18).** The first
+checks ran on a compositor with no keyboard or pointer at all, so nothing had
+been seen and no key had gone through one. A second compositor closes that:
+sway 1.9 with its headless backend has a seat, takes injected keys (`wtype`),
+has a clipboard other programs reach (`wl-copy`, `wl-paste`) and can be
+photographed (`grim`). fwterm was run on it and looked at:
+
+![fwterm on Linux: a shell typed into, with colours, styles, box drawing and Japanese through a fallback face](img/linux-shell.png)
+
+![The first run on Linux, with the shells found there](img/linux-first-run.png)
+
+| What was done | Result |
+| --- | --- |
+| The first run, start to finish, by keyboard | the shells found (the user's own first), `/` measured at 188 MiB/s durable, settings saved to `fwterm.conf`, fwterm started on them |
+| A shell typed into: commands, their output, colours, bold, italic, underline, box drawing | drawn as on Windows |
+| 409 key events of typed text, with Return, Ctrl+C, arrows and function keys | every character and key arrived, in order |
+| The bytes a program receives for typed box-drawing and CJK characters, and Ctrl+D | exact |
+| Clipboard: another program's text read; ours pasted by another program; a newer copy replacing ours; 400 KB pasted | all correct; in fwterm, Ctrl+V of one line and of several (a bracketed paste) |
+| `python dev.py check` on Linux | green for the first time: fwterm 165 tests, fwrender 48, fwbench 121, resmon 82 |
+
+The bugs, none of which a test without a real seat could have shown:
+
+- **Keys stopped for good once the keyboard had gone once.** A seat can lose
+  its keyboard and gain another (one unplugged and plugged in; a virtual one
+  for each burst of typing). The window kept the object of the one that had
+  gone and never asked for the next. It now lets a device go when the seat
+  says it has, and asks again.
+- **A key was read by where it sits, not what it means.** Return from a
+  virtual keyboard, which numbers its keys its own way, was no key at all.
+  A key's code now comes from its keysym; only a key that types something
+  with no code of its own falls back to its place.
+- **No fallback fonts.** They were looked for by their Windows file names in
+  one flat folder. Linux keeps fonts in folders of their own under a few
+  roots; those are walked, and the first installed Japanese or Chinese,
+  Korean and symbol faces are used. A face with PostScript outlines (most of
+  Noto's CJK files) is still refused by `glyphs`, which is the gap that
+  remains.
+- **A running atrium could never have been found.** fwterm looked for
+  atrium's sessions under `%LOCALAPPDATA%` on Linux; atrium keeps them under
+  `$XDG_STATE_HOME` or `~/.local/state`. It now follows atrium's own rule.
+
+Also made Linux's own that day: the first run's shell list (it offered
+Command Prompt), the shim's name (`tmux`, not `tmux.exe`) and `PATH`'s
+separator. The three tests of the Windows installer are scoped to Windows.
+
+**What this still does not show.** A person has not used it: the keys were
+injected and the screen photographed by a program. No pointer event had gone
+through a compositor that day (they have since, below). The
+GPU has not drawn a frame (above). Frame rates on a software renderer mean
+nothing. All of it wants a person at a Linux desktop with a GPU.
+
+**Scaled displays, memory and the title bar (2026-12-06).**
+
+*Scaled displays.* The window draws at the display's own pixels and tells
+the compositor the points they cover: `fractional-scale-v1` with
+`viewporter` where offered, else a whole-number buffer scale. Callers keep
+pixels throughout; the size asked for is in points. A compositor says the
+scale only once a window is on screen, so one dark pixel goes up first and
+the first real frame waits for the answer (250 ms at most). On Linux the
+font's size follows the scale. Seen on sway at 100, 150 and 200 %: 127, 90
+and 66 columns in the same window, the text sharp at each. Not built: the
+font following a scale that changes after start (the window does; the cell
+size does not).
+
+*Memory.* The founder saw foldwave at 74 MB on Windows beside Windows
+Terminal at 27 MB. Measured on Linux, one pane idle at a prompt, resident
+memory of the window's process:
+
+| What is loaded | Resident |
+| --- | --- |
+| fwterm alone (CPU renderer, no fallback face) | 10.0 MiB |
+| After Vulkan had been asked for | 70 MiB, about 60 of it the driver's |
+| Each fallback face, once read | about 7.5 MiB |
+| Defaults after the two fixes below (window, pane host, logs) | 14.6 MiB |
+| 16 panes, everything | about 80 MiB |
+
+Two fixes from it: a fallback face is read when a character first needs it
+(three were read at start), and on Linux Vulkan is not loaded where no GPU
+has a render node. The Windows figure is **not yet explained by
+measurement**: the same two causes (the graphics driver in the process, the
+fallback faces read at start, now lazy there too) are the likely ones, and
+`fwterm --backend cpu` on the founder's machine would show the driver's
+share. A driver's memory is the price of drawing with it; whether another
+route to the GPU on Windows costs less is open (`philosophy.md` §8).
+
+*The title bar.* The desktop is asked to draw it (`xdg-decoration`). Where
+it has no such arrangement, GNOME's among them, fwterm draws its own as the
+grid's top row, above the instrument strip, in the same colours: the
+wordmark, the title, and `–`, `□`, `×`, each lit under the pointer.
+Dragging the row moves the window, a double click maximizes or restores it,
+and a press within a few pixels of an edge or corner resizes from there
+(`titlebar.rs`; `Window::start_move`, `start_resize`, `toggle_maximized`,
+`minimize`, which hand the gesture to the compositor). `FOLDWAVE_TITLE_BAR=own`
+shows it on any desktop. On Windows nothing changes: the system's bar stays.
+
+![fwterm's own title bar on Linux, the close button under the pointer](img/linux-title-bar.png)
+
+Checked on sway with a pointer driven by a program (one virtual pointer
+kept through each gesture; a tool that makes a new one per call loses the
+press while programs pick the new device up): the strip's `SETTINGS` on the
+second row opened the sheet; a drag on the title moved the window 200 by
+200; a drag from the right edge took it from 1200 to 1062 wide; `×` closed
+it and the process ended. These are the first pointer events to go through
+a compositor. Not checked: maximize and minimize (sway does neither for a
+floating window; the requests are sent), and GNOME itself, where the bar is
+there by default and nobody has seen it. The first-run screen does not draw
+the bar yet.
+
+**Not built on Linux yet:**
+
+| Missing | What it needs |
+| --- | --- |
+| A GPU frame that has actually been seen | a first run on a machine with a GPU: the Vulkan export is written and unrun (above) |
+| Frame pacing on Linux | the compositor's frame callbacks; `fifo-v1` and `commit-timing-v1` where offered |
+| A title bar on the first-run screen; the bar seen on GNOME itself | the same row drawn there; a run on a GNOME desktop |
+| The font following a scale that changes after start | the cell size recomputed and the panes laid out again |
+| Copied files and images on the clipboard, dropped files, pointer shapes | the rest of `wl_data_device`; `cursor-shape-v1` |
+| CJK through faces with PostScript outlines | CFF outlines in `glyphs` |
+| Notifications, taskbar progress | the desktop portal, or nothing |
+| An installer, a desktop entry and an icon | a `.desktop` file and the icon in the places a desktop looks; today fwterm is run from where it was built |
+| X11 | a second window backend, if wanted |
+| The program outliving a killed window | a cgroup or parent-death signal at spawn (§11 row 24) |
+
 ## 9. Package plan
 
 One concern each; names are placeholders.
@@ -2780,6 +3059,9 @@ Founder answers of 2026-09-15.
 | 20 | The control channel's transport | **Founder decision (2026-11-08): atrium's `ipc` module (the local JSON-line request/reply pipe or socket) moves to a shared `nativelite-ipc` crate after atrium 0.42.0 ships**; fwterm's host channel and its ctl client use it | Until then fwterm builds nothing on the module; slice 3's reads can start with a client of its own against the documented framing (one line each way per connection) if they are wanted before the move, else they wait. The move is atrium's release work (atrium issue #14), listed here so foldwave does not duplicate it. **Built 2026-11-09 as [`nativelite-ipc`](https://github.com/nativelite/ipc) 0.1.0** (private repo, checkout `repos/ipc`, `8646452`; std only, MIT; verified here: no dependencies, gate green, 23 tests on Windows; atrium depends on it since `aa69fbd` and its `src/ipc.rs` is a facade). **0.1.0 is on crates.io** (published 2026-11-09; read from the crates.io API); fwterm depends on it by version and path like every org crate: `nlipc = { package = "nativelite-ipc", version = "0.2", path = "../ipc" }`. API (`src/lib.rs`): `Listener::bind(addr)`, `poll() -> Option<String>` (non-blocking; one request handed out at a time, `respond` before the next `poll` yields another; a poll without a respond releases the client), `respond(&str)` (never blocks; the remainder drains on later polls; a reply over 8 MiB is refused with `{"ok":false,"err":…}`), `take_security_event()`; client `request(addr, line) -> String` (bounded and deadlined; EOF before the newline is an error); `address(app, pid)` gives `\\.\pipe\<app>-ctl-<pid>`, so fwterm's own channel is `address("foldwave", pid)`; `idle_ms`. Moved as a move: the SDDL and first-instance flag, the 0600 socket with peer-uid check and tripwire, the bounds and deadlines, atrium's exploit replays. Wire delta against atrium 0.43.0: the two oversize refusals say `err` (were `error`). **0.2.0** (`a67ac99`, then the pre-release review `5efc332`, 2026-11-09, tag `v0.2.0`; on crates.io since 2026-11-09 05:57 UTC; atrium's main depends on it since `58bc786`) adds issue #15's API beside the above and changes none of it: `Listener::bind_waking(addr, wake)` (an accept thread calls `wake` on each connect, so a host that sleeps on a doorbell serves a request when it arrives; `poll` stays the fallback, and the wake fires before the request's bytes land, so the first poll after a wake may find nothing); `park() -> Option<Ticket>`, `respond_parked(ticket, reply)` and `take_expired()` for a request answered on a later tick (held at most `HOLD_DEADLINE`, 60 s; at most `MAX_HELD`, 64, never evicting an earlier waiter); the client `request_held(addr, req, hold)`; the hand-over from the accept thread is bounded at `HANDOVER_CAP`, with `refused_at_door()` counting the clients turned away. fwterm's host channel (slice 4) binds with `bind_waking` so a shim's request wakes the window's loop; its ctl client (slice 3) uses `request` and `endpoint_exists`. **0.2.1** (`9848234`, 2026-11-09; on crates.io the same day): `endpoint_exists(addr) -> bool`, one system call that connects nothing (`WaitNamedPipeW` with `NMPWAIT_NOWAIT`; a stat on unix), since `request` retries a missing name for its whole deadline, which a host probing an atrium without `--allow-ctl` cannot afford (§8.7c ask 6) |
 | 21 | Toasts | **Founder decision (2026-11-08): Windows notifications too, if they can be done within the rules**; fwterm's own bar toast ships regardless | Two zero-dependency routes to spike, both our own FFI over std: WinRT toasts through COM activation (`RoGetActivationFactory`, `ToastNotificationManager`), which need an AppUserModelID that the installer registers with the Start Menu shortcut (packaging, §10 M5); or the shell's notification-area balloon (`Shell_NotifyIcon`), which Windows 10 and 11 show as a toast and which needs a tray icon but no registration. Pick by the spike; fall back to the bar alone if neither is clean. **Spiked 2026-11-09 (slice 2): the balloon route is built**, `fwrender::win::Window::notify`: `Shell_NotifyIconW` with `NIF_INFO`, the window's own icon as the tray icon (added on the first notification, removed when the window closes) and as the balloon's large icon, no sound; behind `notify = windows` in the settings (default `bar`: fwterm's bar alone). Not yet seen on screen: the founder's beta check decides whether it stays or the WinRT route is tried next. The WinRT route is untried |
 | 22 | Order of the agent-layer slices | **Founder decision (2026-11-08): the order in §8.7c stands**: pane identity, then attention, then fwterm as a ctl client, then fwterm's own shim; the first two start now, since they wait on nothing | Slices 3 and 4 waited on `nativelite-ipc` (row 20) and the shared verb crate (row 19); both existed by 2026-11-09, so no slice is blocked; all four slices were built that day. The beta check in a window (§10 M5 status) is unchanged and runs when the founder is at the machine |
+| 23 | Direction after M5 | **Founder decision (2026-11-16): the direction in [`philosophy.md`](philosophy.md) stands**: with the §4 targets met, speed and efficiency are pursued at the photon (key-to-photon latency), in the footprint (fast-core time, memory, disk, energy, wakeups) and across the session (what the panes' programs cost), by removing work before speeding it up | The founder's correction, recorded with it: foldwave is about speed and efficiency and "the ability to push beyond", as the fold engine it is named for does; the targets are a floor. Experiments E7 to E16 are proposals, each kept or dropped by its own measurement; the decisions still open are in philosophy §8 (report or act, the default signer, a camera for E7, drawing below the display's rate, a public scorecard, a compression crate, `libwayland-client`, targets beyond §4) |
+| 24 | The first Unix | **Founder decision (2026-11-16): Linux first** | It reuses the Vulkan renderer and has the strongest per-pane controls (a cgroup per pane, pressure-stall information; [`compute.md`](compute.md)). First step, **built 2026-11-16**: `resmon`'s Linux backend ([`sys/linux.rs`](../crates/resmon/src/sys/linux.rs)), which the governor and the measurement harness stand on. Processes with their parents, CPU time, memory and I/O from `/proc`; machine load and memory; which CPUs are fast or efficient (`cpu_capacity`, else the `cpu_core` and `cpu_atom` lists), written as the records `cpu::topology` already parses; thread placement (`sched_setaffinity`); volumes and their mount points (`statvfs`, `mountinfo`), a fixed volume being a writable block device on a disk that cannot be removed; a child's CPU clock named by id and start time; and `resmon::pressure`, Linux's pressure-stall information for CPU, memory and I/O, a governor input Windows has no counterpart for (§8.8). No privilege, no library beyond libc through our own `extern` block; 64-bit x86 and ARM. Checked on Linux 6.18 in a 4-CPU container: 74 unit tests (17 new) pass five runs in a row, `resmon 2` attributes the machine, and the crate still type-checks for Windows (`x86_64-pc-windows-gnu`). **Not checked:** a hybrid CPU (the container's are one kind) and a machine with real disks (`volume::fixed` listed none there). **The whole workspace was built on Linux the same day** (§8.9, "Linux: the first build and the first numbers"): every crate but `fwterm` builds and passes its tests, and `fwbench` gave the first Linux measurements. **A known gap:** `job::KillOnClose` on Linux ends its processes and their process groups when dropped, not when its holder is killed; that needs the pane's program started in a cgroup or with a parent-death signal, which belongs to the spawn in `pty-rs` ([`compute.md`](compute.md), "A job per pane"). macOS needs a Metal renderer (§8.6) and has no date |
+| 25 | The Linux window | **Founder decision (2026-11-16): Wayland first, on nativelite's own implementations of the Wayland client library and of the keymap library, not the system's C ones** ("in C, which is a pain for vulnerabilities"): [`nativelite-wayland`](https://github.com/nativelite/wayland-rs) and [`nativelite-xkb`](https://github.com/nativelite/xkb-rs), std only, MIT, being published; fwrender depends on them by version and path like every org crate, on Linux only. **Wired in the same day**: `fwrender::wl` speaks Wayland and reads keymaps through them, and no system library is loaded for the window (§8.9, "The Wayland window, and fwterm on Linux"). The cost, known when it was decided: Vulkan's own Wayland surface needs the C library's `wl_display`, so a Linux window is drawn by the CPU renderer until Vulkan images are handed to the compositor as dmabufs. This replaced, hours later, the day's first ruling: ~~`libwayland-client` loaded at run time, on the footing of `vulkan-1.dll` on Windows~~ | Wayland is what the main Linux desktops now run; X11 is a later, optional backend. The first cut was built on the system library and checked (a Vulkan swapchain on the window included) before the libraries were ready; `wl/sys.rs`, its binding, was removed when they were. Open from it: a first run of the dmabuf path on a GPU (built 2026-11-18, the Vulkan export unrun); where fwterm's folder lives on Linux (`~/.local/share/foldwave` as built); ~~a title bar on GNOME~~ (built 2026-12-06, our own in the grid, §8.9) |
 
 **Experiment E2: built-in console host vs OpenConsole (part of M0).**
 

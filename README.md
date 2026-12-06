@@ -26,7 +26,8 @@ One of three products that each own a key piece of agentic development:
 | --- | --- |
 | [`docs/design.md`](docs/design.md) | The design, plus founder decisions (§11) and milestones (§10) |
 | [`docs/prior-art.md`](docs/prior-art.md) | Verified facts about 13 open-source terminals: licences, parsers, renderers, scrollback |
-| [`docs/compute.md`](docs/compute.md) | GPU compute: CUDA and vendor-neutral options, and experiment E1 (GPU contention) |
+| [`docs/compute.md`](docs/compute.md) | GPU compute: CUDA and vendor-neutral options, experiment E1 (GPU contention), and what each OS offers for placing work cheaply |
+| [`docs/philosophy.md`](docs/philosophy.md) | A proposal: what "best" means once the targets are met, and the experiments that would prove it |
 
 The competitive landscape for the whole suite is in
 [nativelite/ops `roadmap/competitive-landscape.md`](https://github.com/nativelite/ops/blob/main/roadmap/competitive-landscape.md).
@@ -36,7 +37,7 @@ The competitive landscape for the whole suite is in
 | Crate | Concern | License |
 | --- | --- | --- |
 | [`crates/fwterm`](crates/fwterm) | the terminal: split panes, logs, search, blocks, settings, first run, install | FSL-1.1-Apache-2.0 |
-| [`crates/fwrender`](crates/fwrender) | the renderer: cell frames, glyph atlas, Vulkan and CPU backends, the Win32 window | MIT |
+| [`crates/fwrender`](crates/fwrender) | the renderer: cell frames, glyph atlas, Vulkan and CPU backends, the Win32 window and the Wayland window | MIT |
 | [`crates/resmon`](crates/resmon) | CPU, RAM, disk I/O and GPU use by process tree; drives and CPU sets | MIT |
 | [`crates/fwcuda`](crates/fwcuda) | a runtime-loaded binding to the CUDA driver, for the GPU search index | MIT |
 | [`crates/fwbench`](crates/fwbench) | measurement harness: pane floods, key-echo latency, log checks | MIT |
@@ -87,6 +88,19 @@ serves instead. The strip's SETTINGS and HELP buttons, at its right end,
 light up under the pointer and open the settings sheet and this help.
 
 `fwterm --help` lists every option and key.
+
+## Linux
+
+foldwave builds and runs on Linux (64-bit x86 and ARM) on a Wayland desktop,
+as a first cut: `cargo build --release --bin fwterm`, then
+`target/release/fwterm`. It needs nothing installed: Wayland is spoken by
+[`nativelite-wayland`](https://github.com/nativelite/wayland-rs) and the
+keyboard read by [`nativelite-xkb`](https://github.com/nativelite/xkb-rs),
+nativelite's own, and the binary links libc alone. The GPU draws the window
+where the driver and the compositor both handle dmabufs (written, and not
+yet run on a real GPU); otherwise the CPU renderer does. What works and what
+does not yet (no installer, no pointer shapes) is in
+[`docs/design.md`](docs/design.md) §8.9.
 
 ## Install (Windows)
 

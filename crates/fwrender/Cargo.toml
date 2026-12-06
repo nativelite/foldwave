@@ -1,6 +1,6 @@
 [package]
 name = "nativelite-fwrender"
-version = "0.2.0"
+version = "0.3.0"
 description = "foldwave's M3 renderer spike: a cell frame with row damage, a glyph atlas, a CPU reference renderer and a hand-bound Vulkan backend, using only the Rust standard library."
 license = "MIT"
 keywords = ["terminal", "renderer", "vulkan", "gpu", "nativelite"]
@@ -19,3 +19,9 @@ glyphs = { package = "nativelite-glyphs", version = "0.1.0", path = "../../../gl
 [lib]
 name = "fwrender"
 path = "src/lib.rs"
+
+# The Wayland window (Linux): nativelite's own client library and keymap
+# reader, both std-only. Nothing of the system's is linked or loaded for it.
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland = { package = "nativelite-wayland", version = "0.1.0", path = "../../../wayland-rs" }
+xkb = { package = "nativelite-xkb", version = "0.1.0", path = "../../../xkb-rs" }

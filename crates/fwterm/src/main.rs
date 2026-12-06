@@ -84,24 +84,32 @@ mod strip;
 mod team;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod theme;
+mod titlebar;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod wire;
 // Built into the executable by build.rs; here for its tests.
 #[cfg(test)]
 mod winres;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn main() {
     std::process::exit(app::run());
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn main() {
-    eprintln!("fwterm: the prototype is Windows-only for now");
+    eprintln!("fwterm: built for Windows and Linux so far");
     std::process::exit(1);
 }
 
+/// The window system this build draws on: the same names on each.
 #[cfg(windows)]
+pub(crate) use fwrender::win as plat;
+/// The window system this build draws on: the same names on each.
+#[cfg(target_os = "linux")]
+pub(crate) use fwrender::wl as plat;
+
+#[cfg(any(windows, target_os = "linux"))]
 mod app {
     use crate::agents;
     use crate::altscreen;
@@ -123,13 +131,14 @@ mod app {
     use crate::layout::{neighbor, pane_at, Dir, Layout, PaneId, Placement, Rect, Toward};
     use crate::logstore;
     use crate::mouse;
+    use crate::plat::{display_refresh_hz, CpuPresenter, Cursor, Event, Waker, Window};
     use crate::ribbon;
     use crate::select::{self, Point, Selection};
     use crate::settings_ui;
     use crate::strip;
     use crate::team;
     use crate::theme::Theme;
-    use fwrender::win::{display_refresh_hz, CpuPresenter, Cursor, Event, Waker, Window};
+    use crate::titlebar;
     use fwrender::{
         Atlas, CellInstance, CpuRenderer, FontRasterizer, Frame, GlyphKey, GlyphPart, Highlight,
         Metrics, Palette, Rasterizer, Sharpening,
@@ -152,6 +161,7 @@ mod app {
         };
     }
 
+    #[cfg(windows)]
     fn say(msg: &str) {
         use std::os::windows::io::AsRawHandle;
         if !io::stderr().as_raw_handle().is_null() {
@@ -159,8 +169,27 @@ mod app {
         } else {
             // A console wants CR LF.
             let text = format!("{}\r\n", msg.replace('\n', "\r\n"));
-            fwrender::win::write_parent_console(&text);
+            crate::plat::write_parent_console(&text);
         }
+    }
+
+    /// On Linux standard error is always there: the terminal fwterm was
+    /// started from, or wherever it was sent.
+    #[cfg(not(windows))]
+    fn say(msg: &str) {
+        eprintln!("{msg}");
+    }
+
+    /// The shell a pane runs when none is named: `cmd.exe` on Windows; on
+    /// Linux the user's own (`$SHELL`), else `/bin/sh`.
+    fn default_shell() -> String {
+        if cfg!(windows) {
+            return "cmd.exe".into();
+        }
+        std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/bin/sh".into())
     }
 
     const USAGE: &str = "\
@@ -385,7 +414,7 @@ keys:
             uninstall: false,
             quiet: false,
             panes: 1,
-            shell: vec!["cmd.exe".into()],
+            shell: vec![default_shell()],
             shell_set: false,
         };
         let mut i = 0;
@@ -1332,7 +1361,7 @@ keys:
 
     /// The settings file, if there is one.
     fn settings() -> (Option<PathBuf>, logstore::Settings) {
-        let app = logstore::app_dir(std::env::var_os("LOCALAPPDATA"));
+        let app = logstore::app_dir(logstore::user_base());
         let settings = app
             .as_deref()
             .and_then(|a| std::fs::read_to_string(logstore::settings_path(a)).ok())
@@ -1968,7 +1997,7 @@ keys:
         y: i32,
         m: Metrics,
     ) -> bool {
-        if fwrender::win::shift_down() || p.back != 0 || p.deep.is_some() {
+        if crate::plat::shift_down() || p.back != 0 || p.deep.is_some() {
             return false;
         }
         let (tracking, sgr) = p.shared.term.lock().unwrap().mouse();
@@ -1979,8 +2008,8 @@ keys:
         let col = within(x, m.cell_w, p.rect.left, p.rect.cols);
         let mods = mouse::Mods {
             shift: false,
-            alt: fwrender::win::alt_down(),
-            ctrl: fwrender::win::ctrl_down(),
+            alt: crate::plat::alt_down(),
+            ctrl: crate::plat::ctrl_down(),
         };
         match mouse::report(tracking, sgr, button, action, row, col, mods) {
             Some(bytes) => {
@@ -2027,7 +2056,7 @@ keys:
             return true;
         }
         let alt = p.shared.term.lock().unwrap().in_alternate_screen();
-        if alt && !fwrender::win::shift_down() && p.back == 0 {
+        if alt && !crate::plat::shift_down() && p.back == 0 {
             let keys = mouse::wheel_as_arrows(delta > 0, notches * 3);
             let _ = p.session.lock().unwrap().write(&keys);
             return true;
@@ -2122,11 +2151,18 @@ keys:
         line: &[(char, strip::Kind)],
         cols: usize,
         hover: Option<strip::Button>,
+        at: usize,
         frame: &mut Frame,
         pen: &mut Pen,
     ) {
-        let t = pen.theme;
         let row = strip::with_buttons(line, cols, hover);
+        draw_row(&row, at, frame, pen);
+    }
+
+    /// One row of readings or of the title bar, drawn at grid row `at` in
+    /// the title bar's colours.
+    fn draw_row(row: &[(char, strip::Kind)], at: usize, frame: &mut Frame, pen: &mut Pen) {
+        let t = pen.theme;
         for (col, &(ch, kind)) in row.iter().enumerate() {
             let (fg, bg) = match kind {
                 strip::Kind::Label => (t.dim, t.surface),
@@ -2144,7 +2180,7 @@ keys:
             };
             let glyph = pen.atlas.slot(key, pen.raster);
             frame.put(
-                0,
+                at,
                 col,
                 CellInstance {
                     glyph,
@@ -4150,17 +4186,18 @@ keys:
             env.extend(shell_integration(&program[0]));
         }
         let session = if args.pipe {
-            use std::os::windows::process::CommandExt;
             use std::process::{Command, Stdio};
-            // CREATE_NO_WINDOW: no console at all, not even a hidden one.
-            let mut child = Command::new(&program[0])
+            let mut command = Command::new(&program[0]);
+            command
                 .args(&shell_args)
                 .envs(env.iter().map(|(k, v)| (k, v)))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .creation_flags(0x0800_0000)
-                .spawn()?;
+                .stderr(Stdio::piped());
+            // CREATE_NO_WINDOW: no console at all, not even a hidden one.
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+            let mut child = command.spawn()?;
             let (mut out, mut err) = (
                 child.stdout.take().expect("piped"),
                 child.stderr.take().expect("piped"),
@@ -4245,7 +4282,7 @@ keys:
     fn start_pressure_watch(
         hosts: Arc<Mutex<governor::Family>>,
         cpu: Arc<AtomicU64>,
-        wake: Option<fwrender::win::Waker>,
+        wake: Option<crate::plat::Waker>,
     ) -> Arc<AtomicBool> {
         let busy = Arc::new(AtomicBool::new(false));
         let flag = busy.clone();
@@ -4395,7 +4432,7 @@ keys:
         .and_then(|_| reg(&["import".as_ref(), file.as_os_str()]));
         let _ = std::fs::remove_file(&file);
         written?;
-        fwrender::win::announce_environment_change();
+        crate::plat::announce_environment_change();
         Ok(true)
     }
 
@@ -4515,6 +4552,7 @@ keys:
             say!("fwterm: {dir} stays in your PATH: {e}");
         }
         let left = install::remove_files(&p, &me);
+        #[cfg_attr(not(windows), allow(unused_variables))]
         let (running, busy): (Vec<PathBuf>, Vec<PathBuf>) = left
             .into_iter()
             .partition(|f| std::fs::canonicalize(f).ok() == std::fs::canonicalize(&me).ok());
@@ -4552,6 +4590,7 @@ keys:
                 say!("fwterm: {e}");
             }
         }
+        #[cfg(windows)]
         if !running.is_empty() {
             // This program's own file: removed once it has exited, with the
             // folder if nothing else is left in it.
@@ -4760,6 +4799,15 @@ keys:
 
     /// Console lane host (design §11 row 6), for the window's panes or a pane
     /// host's: set once, before the first console starts.
+    #[cfg(not(windows))]
+    fn choose_console_host(_args: &Args) -> io::Result<()> {
+        // A pty is the kernel's on Linux: there is no console host to choose.
+        Ok(())
+    }
+
+    /// Console lane host (design §11 row 6), for the window's panes or a pane
+    /// host's: set once, before the first console starts.
+    #[cfg(windows)]
     fn choose_console_host(args: &Args) -> io::Result<()> {
         // An explicit --conpty, else a
         // conpty.dll shipped beside fwterm.exe (Microsoft's ConPTY package,
@@ -4794,6 +4842,16 @@ keys:
         // Mono at 16 px.
         let conf = settings().1;
         let px = args.px.or(conf.px.map(|p| p as f32)).unwrap_or(16.0);
+        // The window first: on Linux the font's size follows the display's
+        // scale, which the window knows, so text is the size asked for on
+        // screen and drawn at the display's own pixels. (On Windows a font
+        // size is in pixels as it always was here.)
+        let window = Window::new(&args.title, args.size.0, args.size.1)?;
+        let px = if cfg!(target_os = "linux") {
+            px * window.dpi() as f32 / 96.0
+        } else {
+            px
+        };
         let font = args.font.clone().or(conf.font.clone());
         let mut raster = match &font {
             // JetBrains Mono, compiled in: no font folder to scan.
@@ -4811,7 +4869,6 @@ keys:
             raster.set_sharpening(Sharpening::OFF);
         }
         let m = raster.metrics();
-        let window = Window::new(&args.title, args.size.0, args.size.1)?;
         let (w, h) = window.client_size();
         let mut atlas = Atlas::new(m, 2048, 2048);
         let mut surface = if args.backend == "vulkan" {
@@ -4845,7 +4902,7 @@ keys:
         }
         // The first run: asked for, or no settings file yet (not for
         // --pipe or --stats, which tests and benchmarks use).
-        let fresh = logstore::app_dir(std::env::var_os("LOCALAPPDATA"))
+        let fresh = logstore::app_dir(logstore::user_base())
             .is_some_and(|a| !logstore::settings_path(&a).exists());
         if args.first_run || (fresh && !args.pipe && args.stats.is_none()) {
             let (s, end) = ask_first_run(surface, &mut atlas, &mut raster, &mut gpu_faults)?;
@@ -4901,6 +4958,13 @@ keys:
         let hosts = Arc::new(Mutex::new(governor::Family::default()));
         // The instrument strip takes the grid's top row (design §11 row 17).
         let mut strip_rows = usize::from(settings().1.instruments.unwrap_or(true));
+        // Above it, foldwave's own title bar where the desktop draws none
+        // (GNOME): a row to drag the window by, with its three buttons.
+        let title_rows = usize::from(!surface.window().has_title_bar());
+        let mut title_hover: Option<titlebar::Button> = None;
+        let mut title_drawn: Option<(String, Option<titlebar::Button>, usize)> = None;
+        // The title bar's close button was pressed.
+        let mut close_asked = false;
         let mut ribbon = settings().1.ribbon.unwrap_or(true);
         let cpu_share = Arc::new(AtomicU64::new(NO_READING));
         let busy = if args.governor || strip_rows > 0 {
@@ -4940,7 +5004,14 @@ keys:
         };
         let ids: Vec<PaneId> = (0..args.panes).collect();
         let mut layout = Layout::grid(&ids);
-        let mut placement = place_panes(&layout, None, grid_rows, grid_cols, strip_rows, ribbon);
+        let mut placement = place_panes(
+            &layout,
+            None,
+            grid_rows,
+            grid_cols,
+            title_rows + strip_rows,
+            ribbon,
+        );
         let mut panes = placement
             .panes
             .iter()
@@ -5014,13 +5085,20 @@ keys:
         let mut log_free: Option<(Instant, Option<(String, u64)>)> = None;
         // Every pane starts at its real size; a zoom then hides the rest.
         if zoom.is_some() {
-            placement = place_panes(&layout, zoom, grid_rows, grid_cols, strip_rows, ribbon);
+            placement = place_panes(
+                &layout,
+                zoom,
+                grid_rows,
+                grid_cols,
+                title_rows + strip_rows,
+                ribbon,
+            );
             place_all(&mut panes, &placement);
         }
 
         // This thread draws: it must win a core when a frame is due, even with
         // every core busy moving output.
-        fwrender::win::raise_thread_priority();
+        crate::plat::raise_thread_priority();
         let hz = args.max_fps.or_else(display_refresh_hz).unwrap_or(60);
         let min_interval = Duration::from_secs_f64(1.0 / hz as f64);
         // The look: --theme, else the settings file's, else Mirai; then the
@@ -5136,6 +5214,9 @@ keys:
             events.clear();
             let wait_from = Instant::now();
             surface.window().wait(timeout, &mut events);
+            if std::mem::take(&mut close_asked) {
+                events.push(Event::CloseRequested);
+            }
             // A wake with nothing to show for it (no event, no output, not
             // the timeout) may be the channel's doorbell.
             if channel.is_some()
@@ -5229,7 +5310,11 @@ keys:
                                             .unwrap_or(env.caller);
                                         if zoom.take().is_some() {
                                             placement = place_panes(
-                                                &layout, zoom, grid_rows, grid_cols, strip_rows,
+                                                &layout,
+                                                zoom,
+                                                grid_rows,
+                                                grid_cols,
+                                                title_rows + strip_rows,
                                                 ribbon,
                                             );
                                             place_all(&mut panes, &placement);
@@ -5262,7 +5347,11 @@ keys:
                                         } else {
                                             next_id += 1;
                                             placement = place_panes(
-                                                &layout, zoom, grid_rows, grid_cols, strip_rows,
+                                                &layout,
+                                                zoom,
+                                                grid_rows,
+                                                grid_cols,
+                                                title_rows + strip_rows,
                                                 ribbon,
                                             );
                                             let rect = placement
@@ -5291,8 +5380,12 @@ keys:
                                                 Err(e) => {
                                                     layout.remove(id);
                                                     placement = place_panes(
-                                                        &layout, zoom, grid_rows, grid_cols,
-                                                        strip_rows, ribbon,
+                                                        &layout,
+                                                        zoom,
+                                                        grid_rows,
+                                                        grid_cols,
+                                                        title_rows + strip_rows,
+                                                        ribbon,
                                                     );
                                                     place_all(&mut panes, &placement);
                                                     layout_dirty = true;
@@ -5357,25 +5450,30 @@ keys:
                 // hand, sheet open or not, so this comes before the sheets
                 // take the rest. Nothing else wants a plain move.
                 if let Event::Move(..) | Event::Leave = *e {
-                    let now = match *e {
-                        Event::Move(x, y) if x >= 0 && y >= 0 && strip_rows > 0 => {
-                            let (row, col) = (
-                                y as usize / m.cell_h as usize,
-                                x as usize / m.cell_w as usize,
-                            );
-                            (row == 0)
-                                .then(|| strip::button_at(grid_cols, col))
-                                .flatten()
-                        }
+                    let at = match *e {
+                        Event::Move(x, y) if x >= 0 && y >= 0 => Some((
+                            y as usize / m.cell_h as usize,
+                            x as usize / m.cell_w as usize,
+                        )),
                         _ => None,
                     };
-                    if now != hover {
+                    let now = at
+                        .filter(|&(row, _)| strip_rows > 0 && row == title_rows)
+                        .and_then(|(_, col)| strip::button_at(grid_cols, col));
+                    // The title bar's buttons light the same way.
+                    let over = at
+                        .filter(|&(row, _)| row < title_rows)
+                        .and_then(|(_, col)| titlebar::button_at(grid_cols, col));
+                    if now != hover || over != title_hover {
                         hover = now;
-                        surface.window().set_cursor(if now.is_some() {
-                            Cursor::Hand
-                        } else {
-                            Cursor::Arrow
-                        });
+                        title_hover = over;
+                        surface
+                            .window()
+                            .set_cursor(if now.is_some() || over.is_some() {
+                                Cursor::Hand
+                            } else {
+                                Cursor::Arrow
+                            });
                     }
                     continue;
                 }
@@ -5492,7 +5590,12 @@ keys:
                                 strip_rows = rows;
                                 ribbon = rib;
                                 placement = place_panes(
-                                    &layout, zoom, grid_rows, grid_cols, strip_rows, ribbon,
+                                    &layout,
+                                    zoom,
+                                    grid_rows,
+                                    grid_cols,
+                                    title_rows + strip_rows,
+                                    ribbon,
                                 );
                                 place_all(&mut panes, &placement);
                             }
@@ -5717,7 +5820,7 @@ keys:
                                 f.running = Some(rx);
                             } else if !f.hits.is_empty() {
                                 let n = f.hits.len();
-                                f.at = if fwrender::win::shift_down() {
+                                f.at = if crate::plat::shift_down() {
                                     (f.at + n - 1) % n
                                 } else {
                                     (f.at + 1) % n
@@ -5741,8 +5844,8 @@ keys:
                         Event::Char(_) => continue,
                         Event::Key { vk, down: true }
                             if !(vk == 0x46
-                                && fwrender::win::ctrl_down()
-                                && fwrender::win::shift_down()) =>
+                                && crate::plat::ctrl_down()
+                                && crate::plat::shift_down()) =>
                         {
                             continue
                         }
@@ -5759,10 +5862,9 @@ keys:
                         char_bytes(c, &mut input);
                     }
                     Event::Key { vk, down: true } => {
-                        let (ctrl, shift) =
-                            (fwrender::win::ctrl_down(), fwrender::win::shift_down());
+                        let (ctrl, shift) = (crate::plat::ctrl_down(), crate::plat::shift_down());
                         // AltGr is Ctrl+Alt: leave its characters alone.
-                        let ctrl = ctrl && !fwrender::win::alt_down();
+                        let ctrl = ctrl && !crate::plat::alt_down();
                         let page = panes[fi].rect.rows.max(2) - 1;
                         // Ctrl+Shift+C, or Ctrl+C while something is selected:
                         // copy. Plain Ctrl+C otherwise reaches the program.
@@ -5842,7 +5944,7 @@ keys:
                         }
                         // F1: the help sheet, the keys. (It types no
                         // character either.)
-                        if vk == 0x70 && !ctrl && !shift && !fwrender::win::alt_down() {
+                        if vk == 0x70 && !ctrl && !shift && !crate::plat::alt_down() {
                             help_sheet = Some(help::Sheet::new());
                             layout_dirty = true;
                             continue;
@@ -6002,7 +6104,7 @@ keys:
                         pane.shared.pending.store(true, Ordering::Release);
                     }
                     Event::SysKey { vk, down: true } => {
-                        let shift = fwrender::win::shift_down();
+                        let shift = crate::plat::shift_down();
                         let r = panes[fi].rect;
                         let dir = match vk {
                             // Alt+Shift+Plus / Minus / D: split the pane.
@@ -6027,7 +6129,12 @@ keys:
                         // Splitting or moving the focus shows every pane again.
                         if (dir.is_some() || toward.is_some()) && zoom.take().is_some() {
                             placement = place_panes(
-                                &layout, zoom, grid_rows, grid_cols, strip_rows, ribbon,
+                                &layout,
+                                zoom,
+                                grid_rows,
+                                grid_cols,
+                                title_rows + strip_rows,
+                                ribbon,
                             );
                             place_all(&mut panes, &placement);
                             layout_dirty = true;
@@ -6043,7 +6150,12 @@ keys:
                             if room >= 3 && layout.split(focus, dir, id) {
                                 next_id += 1;
                                 placement = place_panes(
-                                    &layout, zoom, grid_rows, grid_cols, strip_rows, ribbon,
+                                    &layout,
+                                    zoom,
+                                    grid_rows,
+                                    grid_cols,
+                                    title_rows + strip_rows,
+                                    ribbon,
                                 );
                                 let rect = placement
                                     .panes
@@ -6060,7 +6172,12 @@ keys:
                                         say!("fwterm: new pane: {e}");
                                         layout.remove(id);
                                         placement = place_panes(
-                                            &layout, zoom, grid_rows, grid_cols, strip_rows, ribbon,
+                                            &layout,
+                                            zoom,
+                                            grid_rows,
+                                            grid_cols,
+                                            title_rows + strip_rows,
+                                            ribbon,
                                         );
                                     }
                                 }
@@ -6081,9 +6198,40 @@ keys:
                             y as usize / m.cell_h as usize,
                             x as usize / m.cell_w as usize,
                         );
+                        // foldwave's own frame, where the desktop draws
+                        // none: a press at the window's edge resizes it, one
+                        // on the title bar's buttons does what they say, and
+                        // one anywhere else on it drags the window (twice,
+                        // quickly: maximizes it or puts it back).
+                        if title_rows > 0 {
+                            let (w, h) = surface.window().client_size();
+                            let grip = (m.cell_w / 2).max(4);
+                            if let Some(edge) = titlebar::edge_at(x, y, w, h, grip) {
+                                surface.window().start_resize(edge);
+                                continue;
+                            }
+                            if row < title_rows {
+                                let double = matches!(*e, Event::DoubleClick(..));
+                                match titlebar::button_at(grid_cols, col) {
+                                    Some(titlebar::Button::Minimize) => surface.window().minimize(),
+                                    Some(titlebar::Button::Maximize) => {
+                                        surface.window().toggle_maximized()
+                                    }
+                                    Some(titlebar::Button::Close) => {
+                                        // Handled as the desktop's own close
+                                        // is, on the next turn of the loop.
+                                        close_asked = true;
+                                        surface.window().waker().wake();
+                                    }
+                                    None if double => surface.window().toggle_maximized(),
+                                    None => surface.window().start_move(),
+                                }
+                                continue;
+                            }
+                        }
                         // The strip's buttons; the rest of the strip takes
                         // the click and does nothing with it.
-                        if strip_rows > 0 && row == 0 {
+                        if strip_rows > 0 && row == title_rows {
                             match strip::button_at(grid_cols, col) {
                                 Some(strip::Button::Settings) => {
                                     help_sheet = None;
@@ -6230,8 +6378,14 @@ keys:
                             surface = after_draw_error(surface, e, &atlas, &mut gpu_faults)?;
                         }
                         (grid_rows, grid_cols) = grid(w, h);
-                        placement =
-                            place_panes(&layout, zoom, grid_rows, grid_cols, strip_rows, ribbon);
+                        placement = place_panes(
+                            &layout,
+                            zoom,
+                            grid_rows,
+                            grid_cols,
+                            title_rows + strip_rows,
+                            ribbon,
+                        );
                         place_all(&mut panes, &placement);
                         frame.damage_all();
                         layout_dirty = true;
@@ -6382,7 +6536,14 @@ keys:
                 }
             }
             if layout_dirty {
-                placement = place_panes(&layout, zoom, grid_rows, grid_cols, strip_rows, ribbon);
+                placement = place_panes(
+                    &layout,
+                    zoom,
+                    grid_rows,
+                    grid_cols,
+                    title_rows + strip_rows,
+                    ribbon,
+                );
                 place_all(&mut panes, &placement);
             }
             // Hidden panes stop parsing when the governor says so, and catch
@@ -6524,8 +6685,21 @@ keys:
                 draw_dividers(&placement, focus, &flashing, &mut frame, &mut pen);
                 layout_dirty = false;
             }
-            // The instrument strip, over the grid's top row: its readings
-            // at most twice a second, drawn when they change.
+            // foldwave's own title bar, on the grid's top row, when the
+            // desktop draws none: drawn when its title, the button under
+            // the pointer or the window's width changes.
+            if title_rows > 0 {
+                let want = (window_title.clone(), title_hover, grid_cols);
+                if relayout || title_drawn.as_ref() != Some(&want) {
+                    let row = titlebar::line(&want.0, grid_cols, title_hover);
+                    draw_row(&row, 0, &mut frame, &mut pen);
+                    title_drawn = Some(want);
+                    drew = true;
+                }
+            }
+            // The instrument strip, over the grid's top row (the second,
+            // under foldwave's own title bar): its readings at most twice a
+            // second, drawn when they change.
             if strip_rows > 0 && (relayout || Instant::now() >= strip_next) {
                 strip_next = Instant::now() + Duration::from_millis(500);
                 if log_free
@@ -6586,7 +6760,7 @@ keys:
                 };
                 let line = strip::line(&readings);
                 if relayout || line != strip_line || hover != drawn_hover {
-                    draw_strip(&line, grid_cols, hover, &mut frame, &mut pen);
+                    draw_strip(&line, grid_cols, hover, title_rows, &mut frame, &mut pen);
                     strip_line = line;
                     drawn_hover = hover;
                     drew = true;
@@ -6594,7 +6768,14 @@ keys:
             } else if strip_rows > 0 && hover != drawn_hover {
                 // The pointer moved on or off a button between readings:
                 // the strip as last read, lit anew.
-                draw_strip(&strip_line, grid_cols, hover, &mut frame, &mut pen);
+                draw_strip(
+                    &strip_line,
+                    grid_cols,
+                    hover,
+                    title_rows,
+                    &mut frame,
+                    &mut pen,
+                );
                 drawn_hover = hover;
                 drew = true;
             }
@@ -7143,7 +7324,7 @@ keys:
             assert!(parse(&argv(&["--pipe", "--", "x"])).unwrap().pipe);
             assert!(parse(&argv(&["--backend", "gl"])).is_err());
             assert!(parse(&argv(&["--size", "10x10"])).is_err());
-            assert_eq!(parse(&argv(&[])).unwrap().shell, ["cmd.exe"]);
+            assert_eq!(parse(&argv(&[])).unwrap().shell, [default_shell()]);
             let f = parse(&argv(&["--font", "Cascadia Mono"])).unwrap();
             assert_eq!(f.font.as_deref(), Some("Cascadia Mono"));
             assert!(parse(&argv(&[])).unwrap().font.is_none());
