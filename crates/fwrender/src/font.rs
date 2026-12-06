@@ -210,11 +210,32 @@ impl Default for Sharpening {
     }
 }
 
+/// A fallback font, read from its file the first time a character the main
+/// font lacks is asked for, and not before. A fallback face is megabytes (a
+/// CJK face is ten or more) and most sessions never need one: read at
+/// start, three of them were a third of the terminal's memory.
+struct Fallback {
+    file: FontFile,
+    px_per_em: f32,
+    /// `None` until first asked for; then the face, or `None` again if the
+    /// file is missing or is not one this crate draws.
+    face: Option<Option<Face>>,
+}
+
+impl Fallback {
+    fn face(&mut self) -> Option<&Face> {
+        let (file, px) = (&self.file, self.px_per_em);
+        self.face
+            .get_or_insert_with(|| Face::load(file, px).ok())
+            .as_ref()
+    }
+}
+
 /// Rasterizes cells with TrueType fonts.
 pub struct FontRasterizer {
     /// Regular, bold, italic, bold italic (by the `BOLD | ITALIC` bits).
     styles: [Option<Face>; 4],
-    fallbacks: Vec<Face>,
+    fallbacks: Vec<Fallback>,
     metrics: Metrics,
     canvas: Canvas,
     sharpening: Sharpening,
@@ -281,7 +302,11 @@ impl FontRasterizer {
         }
         let fallbacks = fallbacks
             .iter()
-            .filter_map(|f| Face::load(f, px_per_em).ok())
+            .map(|file| Fallback {
+                file: file.clone(),
+                px_per_em,
+                face: None,
+            })
             .collect();
         Ok(FontRasterizer {
             styles: faces,
@@ -364,9 +389,18 @@ impl FontRasterizer {
         self.sharpening
     }
 
-    /// How many fallback fonts loaded.
-    pub fn fallback_count(&self) -> usize {
-        self.fallbacks.len()
+    /// How many fallback fonts can be drawn from. Asking reads every one
+    /// of them, which drawing otherwise puts off until a character needs it.
+    pub fn fallback_count(&mut self) -> usize {
+        self.fallbacks
+            .iter_mut()
+            .map(|f| usize::from(f.face().is_some()))
+            .sum()
+    }
+
+    /// How many fallback fonts have been read so far.
+    pub fn fallbacks_read(&self) -> usize {
+        self.fallbacks.iter().filter(|f| f.face.is_some()).count()
     }
 }
 
@@ -447,13 +481,21 @@ impl Rasterizer for FontRasterizer {
         let (styled, italic_face) = styled(styles, style);
         let (face, glyph) = match styled.font.glyph_index(ch) {
             Some(g) => (styled, g),
-            None => match fallbacks
-                .iter()
-                .find_map(|f| f.font.glyph_index(ch).map(|g| (f, g)))
-            {
-                Some(found) => found,
-                None => return, // no font has it: blank
-            },
+            // In order, reading each only when it is reached: the first
+            // that has the character ends the search.
+            None => {
+                let Some(at) = fallbacks.iter_mut().position(|f| {
+                    f.face()
+                        .is_some_and(|face| face.font.glyph_index(ch).is_some())
+                }) else {
+                    return; // no font has it: blank
+                };
+                let face = fallbacks[at].face.as_ref().and_then(Option::as_ref);
+                match face.and_then(|f| Some((f, f.font.glyph_index(ch)?))) {
+                    Some(found) => found,
+                    None => return,
+                }
+            }
         };
         let m = *metrics;
         let w = (m.cell_w * columns) as usize;
@@ -611,6 +653,28 @@ mod tests {
             edges(&it)
         );
         assert!(ink(&it) * 10 > ink(&up) * 9, "about the same ink");
+    }
+
+    #[test]
+    fn a_fallback_is_read_only_when_a_character_needs_it() {
+        // The main font has Latin; the fallback is the same file standing
+        // in for a face that is only needed for what the main one lacks.
+        let main = crate::builtin_default();
+        let other = FontFile::builtin("JetBrainsMono-Italic.ttf", crate::JETBRAINS_MONO_ITALIC);
+        let missing = FontFile::new("/nowhere/no-such-font.ttf");
+        let mut r = FontRasterizer::new(&main.regular, [None, None, None], &[missing, other], 16.0)
+            .expect("the built-in font");
+        assert_eq!(r.fallbacks_read(), 0, "nothing read at the start");
+        let m = r.metrics();
+        let mut out = vec![0u8; (m.cell_w * m.cell_h) as usize];
+        r.rasterize('A', 0, 1, &mut out);
+        assert_eq!(r.fallbacks_read(), 0, "the main font had it");
+        // A character no font here has: each fallback is tried, once.
+        out.fill(0);
+        r.rasterize('\u{10FFFD}', 0, 1, &mut out);
+        assert_eq!(r.fallbacks_read(), 2, "both were looked in");
+        assert!(out.iter().all(|&v| v == 0), "and it draws nothing");
+        assert_eq!(r.fallback_count(), 1, "the missing file is passed over");
     }
 
     #[test]

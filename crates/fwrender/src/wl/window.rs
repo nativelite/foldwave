@@ -11,8 +11,12 @@
 //! [`Window::wait`] or a present flushes them; events are read there, one at
 //! a time, and turned into [`Event`]s.
 
+use super::fractional_scale::{
+    wp_fractional_scale_v1, WpFractionalScaleManagerV1, WpFractionalScaleV1,
+};
 use super::keys;
 use super::linux_dmabuf::{zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1, ZwpLinuxDmabufV1};
+use super::viewporter::{WpViewport, WpViewporter};
 use crate::cpu::CpuRenderer;
 pub use crate::event::{Cursor, Event, TaskbarProgress};
 use crate::vk::{Dmabuf, FrameSink};
@@ -30,8 +34,8 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use wayland::protocol::wayland::{
     wl_buffer, wl_data_device, wl_data_offer, wl_data_source, wl_keyboard, wl_pointer, wl_registry,
-    wl_seat, wl_shm, WlBuffer, WlCompositor, WlDataDevice, WlDataDeviceManager, WlDataOffer,
-    WlDataSource, WlKeyboard, WlPointer, WlRegistry, WlSeat, WlShm, WlSurface,
+    wl_seat, wl_shm, wl_surface, WlBuffer, WlCompositor, WlDataDevice, WlDataDeviceManager,
+    WlDataOffer, WlDataSource, WlKeyboard, WlPointer, WlRegistry, WlSeat, WlShm, WlSurface,
 };
 use wayland::protocol::xdg_shell::{
     xdg_surface, xdg_toplevel, xdg_wm_base, XdgSurface, XdgToplevel, XdgWmBase,
@@ -68,7 +72,13 @@ const DELETE_SYMS: [u32; 2] = [0xffff, 0xff9f];
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 const DOUBLE_CLICK_PX: i32 = 4;
 /// The versions bound, no higher than this code handles.
-const COMPOSITOR_VERSION: u32 = 4;
+/// 6 is where a surface is told the whole-number scale it is shown at.
+const COMPOSITOR_VERSION: u32 = 6;
+/// A scale is counted in 120ths, as the fractional-scale protocol sends it:
+/// 120 is one pixel a point, 180 is 150 %.
+const SCALE_ONE: u32 = 120;
+/// How long opening a window waits to hear the display's scale.
+const SCALE_WAIT: Duration = Duration::from_millis(250);
 const SEAT_VERSION: u32 = 5;
 const DATA_DEVICE_VERSION: u32 = 3;
 /// The names text goes by on the clipboard, best first: UTF-8 by its
@@ -276,9 +286,23 @@ struct Inner {
     keyboard: Option<WlKeyboard>,
     keys: Keyboard,
     events: Vec<Event>,
-    /// The size the next `xdg_surface.configure` applies; 0 leaves it to us.
+    /// The size the next `xdg_surface.configure` applies, in points; 0
+    /// leaves it to us.
     pending: (i32, i32),
+    /// The window's size as the compositor counts it: in points, which a
+    /// scaled display shows as more than one pixel each.
+    logical: (u32, u32),
+    /// The window's size in pixels: what is drawn, and what callers see.
     size: (u32, u32),
+    /// Pixels a point, in 120ths.
+    scale: u32,
+    /// The compositor has said the scale at least once.
+    scale_heard: bool,
+    /// How the compositor is told that the pixels drawn are finer than its
+    /// points: the size they cover (any scale), or else a whole-number
+    /// scale on the buffer.
+    viewport: Option<WpViewport>,
+    fractional: Option<WpFractionalScaleV1>,
     configured: bool,
     /// Where the pointer is while it is over the window.
     pointer_at: Option<(i32, i32)>,
@@ -302,7 +326,42 @@ struct Inner {
     lost: bool,
 }
 
+/// `points` at `scale` 120ths of a pixel each, rounded half up, as the
+/// fractional-scale protocol asks, and never nothing.
+fn to_pixels(points: u32, scale: u32) -> u32 {
+    ((points as u64 * scale as u64 + (SCALE_ONE / 2) as u64) / SCALE_ONE as u64).max(1) as u32
+}
+
 impl Inner {
+    /// Bring the size in pixels, and what the compositor is told about it,
+    /// in line with the size in points and the scale. Called whenever
+    /// either changes.
+    fn apply_size(&mut self) -> Result<(), wayland::Error> {
+        let (w, h) = self.logical;
+        match self.viewport {
+            // The pixels drawn cover this many points, whatever their count.
+            Some(viewport) => viewport.set_destination(&mut self.conn, w as i32, h as i32)?,
+            // No viewport: only a whole-number scale can be said.
+            None => {
+                let whole = (self.scale / SCALE_ONE).max(1);
+                self.scale = whole * SCALE_ONE;
+                let version = self.conn.object(self.surface.id()).map_or(1, |(_, v)| v);
+                if version >= wl_surface::REQ_SET_BUFFER_SCALE_SINCE {
+                    self.surface
+                        .set_buffer_scale(&mut self.conn, whole as i32)?;
+                }
+            }
+        }
+        self.xdg
+            .set_window_geometry(&mut self.conn, 0, 0, w as i32, h as i32)?;
+        let pixels = (to_pixels(w, self.scale), to_pixels(h, self.scale));
+        if pixels != self.size {
+            self.size = pixels;
+            self.push(Event::Resized(pixels.0, pixels.1));
+        }
+        Ok(())
+    }
+
     fn push(&mut self, event: Event) {
         // A pointer move behind another replaces it, as on Windows.
         if let (Event::Move(..), Some(last @ Event::Move(..))) = (event, self.events.last_mut()) {
@@ -369,13 +428,34 @@ impl Inner {
             let xdg_surface::Event::Configure { serial } = xdg_surface::Event::decode(event)?;
             self.xdg.ack_configure(&mut self.conn, serial)?;
             let (w, h) = self.pending;
-            if w > 0 && h > 0 && (w as u32, h as u32) != self.size {
-                self.size = (w as u32, h as u32);
-                self.push(Event::Resized(w as u32, h as u32));
+            if w > 0 && h > 0 {
+                self.logical = (w as u32, h as u32);
             }
+            self.apply_size()?;
             self.configured = true;
             // The compositor wants a frame for this state.
             self.push(Event::Paint);
+        } else if is(self.fractional.map(|f| f.id())) {
+            let wp_fractional_scale_v1::Event::PreferredScale { scale } =
+                wp_fractional_scale_v1::Event::decode(event)?;
+            self.scale_heard = true;
+            if scale > 0 && scale != self.scale {
+                self.scale = scale;
+                self.apply_size()?;
+                self.push(Event::Paint);
+            }
+        } else if event.is_for(&self.surface) {
+            // Without the fractional protocol, the whole-number scale.
+            if let wl_surface::Event::PreferredBufferScale { factor } =
+                wl_surface::Event::decode(event)?
+            {
+                let scale = factor.max(1) as u32 * SCALE_ONE;
+                if self.fractional.is_none() && scale != self.scale {
+                    self.scale = scale;
+                    self.apply_size()?;
+                    self.push(Event::Paint);
+                }
+            }
         } else if is(self.seat.map(|s| s.id())) {
             if let wl_seat::Event::Capabilities { capabilities } = wl_seat::Event::decode(event)? {
                 let seat = self.seat.expect("matched above");
@@ -470,7 +550,9 @@ impl Inner {
 
     fn pointer_event(&mut self, event: wl_pointer::Event) {
         use wl_pointer::Event as P;
-        let px = |v: wayland::wire::Fixed| v.to_f64().floor() as i32;
+        // The compositor speaks in points; callers are told pixels.
+        let scale = f64::from(self.scale) / f64::from(SCALE_ONE);
+        let px = |v: wayland::wire::Fixed| (v.to_f64() * scale).floor() as i32;
         match event {
             P::Enter {
                 surface_x,
@@ -713,6 +795,24 @@ impl Window {
         };
 
         let surface = compositor.create_surface(&mut conn)?;
+        // A scaled display: the compositor says how many pixels a point is
+        // (any fraction), and is told how many points the pixels drawn cover.
+        // Both are needed for a fraction; without them a whole-number scale
+        // still reaches the surface on a recent compositor.
+        let (viewport, fractional) = match (
+            find("wp_viewporter"),
+            find("wp_fractional_scale_manager_v1"),
+        ) {
+            (Some((viewporter, _)), Some((manager, _))) => {
+                let viewporter: WpViewporter = registry.bind(&mut conn, viewporter, 1)?;
+                let manager: WpFractionalScaleManagerV1 = registry.bind(&mut conn, manager, 1)?;
+                (
+                    Some(viewporter.get_viewport(&mut conn, surface)?),
+                    Some(manager.get_fractional_scale(&mut conn, surface)?),
+                )
+            }
+            _ => (None, None),
+        };
         let xdg = wm_base.get_xdg_surface(&mut conn, surface)?;
         let toplevel = xdg.get_toplevel(&mut conn)?;
         // A NUL inside the text would be refused: drop any.
@@ -741,7 +841,12 @@ impl Window {
             keys: Keyboard::new(),
             events: Vec::new(),
             pending: (0, 0),
+            logical: (width, height),
             size: (width, height),
+            scale: SCALE_ONE,
+            scale_heard: false,
+            viewport,
+            fractional,
             configured: false,
             pointer_at: None,
             button_down: false,
@@ -759,6 +864,37 @@ impl Window {
             inner.conn.roundtrip()?;
             inner.drain()?;
         }
+        // A compositor may say the display's scale only once the window is
+        // on screen, and a caller sizes its text by the scale before it
+        // draws anything. So the window goes up first with one dark pixel
+        // stretched over it, and the scale is heard before this returns.
+        if inner.viewport.is_some() {
+            if let Ok(blank) = CpuPresenter::make(&mut inner, 1, 1) {
+                let _ = blank.file.write_all_at(&0xFF06_0B12u32.to_le_bytes(), 0);
+                inner.apply_size()?;
+                inner
+                    .surface
+                    .attach(&mut inner.conn, Some(blank.proxy), 0, 0)?;
+                inner.surface.commit(&mut inner.conn)?;
+                // The scale follows the window onto its display, which a
+                // compositor does on its own clock: wait for it, briefly.
+                let deadline = Instant::now() + SCALE_WAIT;
+                while !inner.scale_heard {
+                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    match inner.conn.wait_event_timeout(left)? {
+                        Some(event) => inner.handle(event)?,
+                        None => break,
+                    }
+                }
+                blank.proxy.destroy(&mut inner.conn)?;
+            }
+        }
+        // What happened while opening is not news to the caller, who has
+        // yet to ask the window its size; a first frame is still wanted.
+        inner.events.clear();
+        inner.push(Event::Paint);
         Ok(inner)
     }
 
@@ -788,14 +924,10 @@ impl Window {
             ));
         }
         let inner = &mut *self.inner.borrow_mut();
-        if inner.size != (width, height) {
-            inner.size = (width, height);
-            inner.push(Event::Resized(width, height));
-        }
-        inner
-            .xdg
-            .set_window_geometry(&mut inner.conn, 0, 0, width as i32, height as i32)
-            .map_err(other)
+        let scale = inner.scale as u64;
+        let points = |px: u32| ((px as u64 * SCALE_ONE as u64 + scale / 2) / scale).max(1) as u32;
+        inner.logical = (points(width), points(height));
+        inner.apply_size().map_err(other)
     }
 
     /// The pointer's place in the window, while it is over it.
@@ -803,9 +935,10 @@ impl Window {
         self.inner.borrow().pointer_at
     }
 
-    /// Dots per inch. Always 96: scaled displays are not handled yet.
+    /// Dots per inch: 96 where a point is a pixel, and more by the display's
+    /// scale (144 at 150 %). A caller sizes its text by it.
     pub fn dpi(&self) -> u32 {
-        96
+        (96 * self.inner.borrow().scale + SCALE_ONE / 2) / SCALE_ONE
     }
 
     /// Does nothing yet: pointer shapes need the cursor-shape protocol or a

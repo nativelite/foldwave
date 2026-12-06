@@ -62,6 +62,17 @@ use sys::*;
 #[cfg(target_os = "linux")]
 const EXPORT_IMAGES: usize = 3;
 
+/// Whether the kernel drives a GPU that can render: `/dev/dri/renderD128`
+/// and up are its render nodes.
+#[cfg(target_os = "linux")]
+fn has_render_node() -> bool {
+    std::fs::read_dir("/dev/dri").is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("renderD"))
+    })
+}
+
 /// Why a renderer cannot export its frames.
 const NO_EXPORT: &str = "the Vulkan driver cannot export frames as dmabufs";
 
@@ -651,6 +662,14 @@ impl VkRenderer {
             return Err(Error::InvalidArgument(
                 "an exporting renderer needs a size and an image",
             ));
+        }
+        // A frame can be exported only by a GPU the kernel drives, and such
+        // a GPU has a render node. Without one there is nothing to ask, and
+        // asking is not free: the loader brings every installed driver into
+        // the process, a software one among them (measured: 60 MiB of a
+        // 70 MiB terminal that then drew on the CPU renderer anyway).
+        if !has_render_node() {
+            return Err(Error::Unsupported("no GPU to export frames from"));
         }
         let instance = create_instance(false, true)?;
         let mut r = VkRenderer::build(instance, FORMAT_B8G8R8A8_UNORM, atlas, false, true)?;

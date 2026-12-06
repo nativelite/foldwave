@@ -21,11 +21,18 @@
 //!   hands the window back when the driver or the compositor refuses, so a
 //!   caller falls back to the CPU renderer.
 
+// Generated, as `linux_dmabuf` below.
+#[allow(dead_code)]
+#[rustfmt::skip]
+mod fractional_scale;
 mod keys;
 // Generated: it carries the whole protocol, of which a part is used.
 #[allow(dead_code)]
 #[rustfmt::skip]
 mod linux_dmabuf;
+#[allow(dead_code)]
+#[rustfmt::skip]
+mod viewporter;
 mod window;
 
 pub use window::{

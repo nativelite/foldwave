@@ -4833,6 +4833,16 @@ keys:
         // Mono at 16 px.
         let conf = settings().1;
         let px = args.px.or(conf.px.map(|p| p as f32)).unwrap_or(16.0);
+        // The window first: on Linux the font's size follows the display's
+        // scale, which the window knows, so text is the size asked for on
+        // screen and drawn at the display's own pixels. (On Windows a font
+        // size is in pixels as it always was here.)
+        let window = Window::new(&args.title, args.size.0, args.size.1)?;
+        let px = if cfg!(target_os = "linux") {
+            px * window.dpi() as f32 / 96.0
+        } else {
+            px
+        };
         let font = args.font.clone().or(conf.font.clone());
         let mut raster = match &font {
             // JetBrains Mono, compiled in: no font folder to scan.
@@ -4850,7 +4860,6 @@ keys:
             raster.set_sharpening(Sharpening::OFF);
         }
         let m = raster.metrics();
-        let window = Window::new(&args.title, args.size.0, args.size.1)?;
         let (w, h) = window.client_size();
         let mut atlas = Atlas::new(m, 2048, 2048);
         let mut surface = if args.backend == "vulkan" {

@@ -348,13 +348,14 @@ fn a_vulkan_window_on_wayland_draws_or_hands_the_window_back() {
             return;
         }
     };
+    let size = window.client_size();
     match VkWindow::try_new(window, &atlas, PresentMode::Fifo) {
         Err((e, window)) => {
             assert!(
                 unavailable(&e),
                 "refused for a reason that is not a fault: {e}"
             );
-            assert_eq!(window.client_size(), (96, 80));
+            assert_eq!(window.client_size(), size, "the same window, as it was");
             println!("no Vulkan frames here ({e}); the window came back");
         }
         Ok(mut v) => {
