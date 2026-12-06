@@ -85,3 +85,16 @@ pub enum Cursor {
     /// A pointing hand: something under the pointer can be clicked.
     Hand,
 }
+
+/// An edge or corner of a window, to resize it from (`Window::start_resize`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}

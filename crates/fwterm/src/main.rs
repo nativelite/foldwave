@@ -84,6 +84,7 @@ mod strip;
 mod team;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod theme;
+mod titlebar;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod wire;
 // Built into the executable by build.rs; here for its tests.
@@ -137,6 +138,7 @@ mod app {
     use crate::strip;
     use crate::team;
     use crate::theme::Theme;
+    use crate::titlebar;
     use fwrender::{
         Atlas, CellInstance, CpuRenderer, FontRasterizer, Frame, GlyphKey, GlyphPart, Highlight,
         Metrics, Palette, Rasterizer, Sharpening,
@@ -2149,11 +2151,18 @@ keys:
         line: &[(char, strip::Kind)],
         cols: usize,
         hover: Option<strip::Button>,
+        at: usize,
         frame: &mut Frame,
         pen: &mut Pen,
     ) {
-        let t = pen.theme;
         let row = strip::with_buttons(line, cols, hover);
+        draw_row(&row, at, frame, pen);
+    }
+
+    /// One row of readings or of the title bar, drawn at grid row `at` in
+    /// the title bar's colours.
+    fn draw_row(row: &[(char, strip::Kind)], at: usize, frame: &mut Frame, pen: &mut Pen) {
+        let t = pen.theme;
         for (col, &(ch, kind)) in row.iter().enumerate() {
             let (fg, bg) = match kind {
                 strip::Kind::Label => (t.dim, t.surface),
@@ -2171,7 +2180,7 @@ keys:
             };
             let glyph = pen.atlas.slot(key, pen.raster);
             frame.put(
-                0,
+                at,
                 col,
                 CellInstance {
                     glyph,
@@ -4949,6 +4958,13 @@ keys:
         let hosts = Arc::new(Mutex::new(governor::Family::default()));
         // The instrument strip takes the grid's top row (design §11 row 17).
         let mut strip_rows = usize::from(settings().1.instruments.unwrap_or(true));
+        // Above it, foldwave's own title bar where the desktop draws none
+        // (GNOME): a row to drag the window by, with its three buttons.
+        let title_rows = usize::from(!surface.window().has_title_bar());
+        let mut title_hover: Option<titlebar::Button> = None;
+        let mut title_drawn: Option<(String, Option<titlebar::Button>, usize)> = None;
+        // The title bar's close button was pressed.
+        let mut close_asked = false;
         let mut ribbon = settings().1.ribbon.unwrap_or(true);
         let cpu_share = Arc::new(AtomicU64::new(NO_READING));
         let busy = if args.governor || strip_rows > 0 {
@@ -4988,7 +5004,14 @@ keys:
         };
         let ids: Vec<PaneId> = (0..args.panes).collect();
         let mut layout = Layout::grid(&ids);
-        let mut placement = place_panes(&layout, None, grid_rows, grid_cols, strip_rows, ribbon);
+        let mut placement = place_panes(
+            &layout,
+            None,
+            grid_rows,
+            grid_cols,
+            title_rows + strip_rows,
+            ribbon,
+        );
         let mut panes = placement
             .panes
             .iter()
@@ -5062,7 +5085,14 @@ keys:
         let mut log_free: Option<(Instant, Option<(String, u64)>)> = None;
         // Every pane starts at its real size; a zoom then hides the rest.
         if zoom.is_some() {
-            placement = place_panes(&layout, zoom, grid_rows, grid_cols, strip_rows, ribbon);
+            placement = place_panes(
+                &layout,
+                zoom,
+                grid_rows,
+                grid_cols,
+                title_rows + strip_rows,
+                ribbon,
+            );
             place_all(&mut panes, &placement);
         }
 
@@ -5184,6 +5214,9 @@ keys:
             events.clear();
             let wait_from = Instant::now();
             surface.window().wait(timeout, &mut events);
+            if std::mem::take(&mut close_asked) {
+                events.push(Event::CloseRequested);
+            }
             // A wake with nothing to show for it (no event, no output, not
             // the timeout) may be the channel's doorbell.
             if channel.is_some()
@@ -5277,7 +5310,11 @@ keys:
                                             .unwrap_or(env.caller);
                                         if zoom.take().is_some() {
                                             placement = place_panes(
-                                                &layout, zoom, grid_rows, grid_cols, strip_rows,
+                                                &layout,
+                                                zoom,
+                                                grid_rows,
+                                                grid_cols,
+                                                title_rows + strip_rows,
                                                 ribbon,
                                             );
                                             place_all(&mut panes, &placement);
@@ -5310,7 +5347,11 @@ keys:
                                         } else {
                                             next_id += 1;
                                             placement = place_panes(
-                                                &layout, zoom, grid_rows, grid_cols, strip_rows,
+                                                &layout,
+                                                zoom,
+                                                grid_rows,
+                                                grid_cols,
+                                                title_rows + strip_rows,
                                                 ribbon,
                                             );
                                             let rect = placement
@@ -5339,8 +5380,12 @@ keys:
                                                 Err(e) => {
                                                     layout.remove(id);
                                                     placement = place_panes(
-                                                        &layout, zoom, grid_rows, grid_cols,
-                                                        strip_rows, ribbon,
+                                                        &layout,
+                                                        zoom,
+                                                        grid_rows,
+                                                        grid_cols,
+                                                        title_rows + strip_rows,
+                                                        ribbon,
                                                     );
                                                     place_all(&mut panes, &placement);
                                                     layout_dirty = true;
@@ -5405,25 +5450,30 @@ keys:
                 // hand, sheet open or not, so this comes before the sheets
                 // take the rest. Nothing else wants a plain move.
                 if let Event::Move(..) | Event::Leave = *e {
-                    let now = match *e {
-                        Event::Move(x, y) if x >= 0 && y >= 0 && strip_rows > 0 => {
-                            let (row, col) = (
-                                y as usize / m.cell_h as usize,
-                                x as usize / m.cell_w as usize,
-                            );
-                            (row == 0)
-                                .then(|| strip::button_at(grid_cols, col))
-                                .flatten()
-                        }
+                    let at = match *e {
+                        Event::Move(x, y) if x >= 0 && y >= 0 => Some((
+                            y as usize / m.cell_h as usize,
+                            x as usize / m.cell_w as usize,
+                        )),
                         _ => None,
                     };
-                    if now != hover {
+                    let now = at
+                        .filter(|&(row, _)| strip_rows > 0 && row == title_rows)
+                        .and_then(|(_, col)| strip::button_at(grid_cols, col));
+                    // The title bar's buttons light the same way.
+                    let over = at
+                        .filter(|&(row, _)| row < title_rows)
+                        .and_then(|(_, col)| titlebar::button_at(grid_cols, col));
+                    if now != hover || over != title_hover {
                         hover = now;
-                        surface.window().set_cursor(if now.is_some() {
-                            Cursor::Hand
-                        } else {
-                            Cursor::Arrow
-                        });
+                        title_hover = over;
+                        surface
+                            .window()
+                            .set_cursor(if now.is_some() || over.is_some() {
+                                Cursor::Hand
+                            } else {
+                                Cursor::Arrow
+                            });
                     }
                     continue;
                 }
@@ -5540,7 +5590,12 @@ keys:
                                 strip_rows = rows;
                                 ribbon = rib;
                                 placement = place_panes(
-                                    &layout, zoom, grid_rows, grid_cols, strip_rows, ribbon,
+                                    &layout,
+                                    zoom,
+                                    grid_rows,
+                                    grid_cols,
+                                    title_rows + strip_rows,
+                                    ribbon,
                                 );
                                 place_all(&mut panes, &placement);
                             }
@@ -6074,7 +6129,12 @@ keys:
                         // Splitting or moving the focus shows every pane again.
                         if (dir.is_some() || toward.is_some()) && zoom.take().is_some() {
                             placement = place_panes(
-                                &layout, zoom, grid_rows, grid_cols, strip_rows, ribbon,
+                                &layout,
+                                zoom,
+                                grid_rows,
+                                grid_cols,
+                                title_rows + strip_rows,
+                                ribbon,
                             );
                             place_all(&mut panes, &placement);
                             layout_dirty = true;
@@ -6090,7 +6150,12 @@ keys:
                             if room >= 3 && layout.split(focus, dir, id) {
                                 next_id += 1;
                                 placement = place_panes(
-                                    &layout, zoom, grid_rows, grid_cols, strip_rows, ribbon,
+                                    &layout,
+                                    zoom,
+                                    grid_rows,
+                                    grid_cols,
+                                    title_rows + strip_rows,
+                                    ribbon,
                                 );
                                 let rect = placement
                                     .panes
@@ -6107,7 +6172,12 @@ keys:
                                         say!("fwterm: new pane: {e}");
                                         layout.remove(id);
                                         placement = place_panes(
-                                            &layout, zoom, grid_rows, grid_cols, strip_rows, ribbon,
+                                            &layout,
+                                            zoom,
+                                            grid_rows,
+                                            grid_cols,
+                                            title_rows + strip_rows,
+                                            ribbon,
                                         );
                                     }
                                 }
@@ -6128,9 +6198,40 @@ keys:
                             y as usize / m.cell_h as usize,
                             x as usize / m.cell_w as usize,
                         );
+                        // foldwave's own frame, where the desktop draws
+                        // none: a press at the window's edge resizes it, one
+                        // on the title bar's buttons does what they say, and
+                        // one anywhere else on it drags the window (twice,
+                        // quickly: maximizes it or puts it back).
+                        if title_rows > 0 {
+                            let (w, h) = surface.window().client_size();
+                            let grip = (m.cell_w / 2).max(4);
+                            if let Some(edge) = titlebar::edge_at(x, y, w, h, grip) {
+                                surface.window().start_resize(edge);
+                                continue;
+                            }
+                            if row < title_rows {
+                                let double = matches!(*e, Event::DoubleClick(..));
+                                match titlebar::button_at(grid_cols, col) {
+                                    Some(titlebar::Button::Minimize) => surface.window().minimize(),
+                                    Some(titlebar::Button::Maximize) => {
+                                        surface.window().toggle_maximized()
+                                    }
+                                    Some(titlebar::Button::Close) => {
+                                        // Handled as the desktop's own close
+                                        // is, on the next turn of the loop.
+                                        close_asked = true;
+                                        surface.window().waker().wake();
+                                    }
+                                    None if double => surface.window().toggle_maximized(),
+                                    None => surface.window().start_move(),
+                                }
+                                continue;
+                            }
+                        }
                         // The strip's buttons; the rest of the strip takes
                         // the click and does nothing with it.
-                        if strip_rows > 0 && row == 0 {
+                        if strip_rows > 0 && row == title_rows {
                             match strip::button_at(grid_cols, col) {
                                 Some(strip::Button::Settings) => {
                                     help_sheet = None;
@@ -6277,8 +6378,14 @@ keys:
                             surface = after_draw_error(surface, e, &atlas, &mut gpu_faults)?;
                         }
                         (grid_rows, grid_cols) = grid(w, h);
-                        placement =
-                            place_panes(&layout, zoom, grid_rows, grid_cols, strip_rows, ribbon);
+                        placement = place_panes(
+                            &layout,
+                            zoom,
+                            grid_rows,
+                            grid_cols,
+                            title_rows + strip_rows,
+                            ribbon,
+                        );
                         place_all(&mut panes, &placement);
                         frame.damage_all();
                         layout_dirty = true;
@@ -6429,7 +6536,14 @@ keys:
                 }
             }
             if layout_dirty {
-                placement = place_panes(&layout, zoom, grid_rows, grid_cols, strip_rows, ribbon);
+                placement = place_panes(
+                    &layout,
+                    zoom,
+                    grid_rows,
+                    grid_cols,
+                    title_rows + strip_rows,
+                    ribbon,
+                );
                 place_all(&mut panes, &placement);
             }
             // Hidden panes stop parsing when the governor says so, and catch
@@ -6571,8 +6685,21 @@ keys:
                 draw_dividers(&placement, focus, &flashing, &mut frame, &mut pen);
                 layout_dirty = false;
             }
-            // The instrument strip, over the grid's top row: its readings
-            // at most twice a second, drawn when they change.
+            // foldwave's own title bar, on the grid's top row, when the
+            // desktop draws none: drawn when its title, the button under
+            // the pointer or the window's width changes.
+            if title_rows > 0 {
+                let want = (window_title.clone(), title_hover, grid_cols);
+                if relayout || title_drawn.as_ref() != Some(&want) {
+                    let row = titlebar::line(&want.0, grid_cols, title_hover);
+                    draw_row(&row, 0, &mut frame, &mut pen);
+                    title_drawn = Some(want);
+                    drew = true;
+                }
+            }
+            // The instrument strip, over the grid's top row (the second,
+            // under foldwave's own title bar): its readings at most twice a
+            // second, drawn when they change.
             if strip_rows > 0 && (relayout || Instant::now() >= strip_next) {
                 strip_next = Instant::now() + Duration::from_millis(500);
                 if log_free
@@ -6633,7 +6760,7 @@ keys:
                 };
                 let line = strip::line(&readings);
                 if relayout || line != strip_line || hover != drawn_hover {
-                    draw_strip(&line, grid_cols, hover, &mut frame, &mut pen);
+                    draw_strip(&line, grid_cols, hover, title_rows, &mut frame, &mut pen);
                     strip_line = line;
                     drawn_hover = hover;
                     drew = true;
@@ -6641,7 +6768,14 @@ keys:
             } else if strip_rows > 0 && hover != drawn_hover {
                 // The pointer moved on or off a button between readings:
                 // the strip as last read, lit anew.
-                draw_strip(&strip_line, grid_cols, hover, &mut frame, &mut pen);
+                draw_strip(
+                    &strip_line,
+                    grid_cols,
+                    hover,
+                    title_rows,
+                    &mut frame,
+                    &mut pen,
+                );
                 drawn_hover = hover;
                 drew = true;
             }

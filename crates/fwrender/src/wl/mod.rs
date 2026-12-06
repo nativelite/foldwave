@@ -34,11 +34,14 @@ mod linux_dmabuf;
 #[rustfmt::skip]
 mod viewporter;
 mod window;
+#[allow(dead_code)]
+#[rustfmt::skip]
+mod xdg_decoration;
 
 pub use window::{
     alt_down, announce_environment_change, ctrl_down, display_refresh_hz, raise_thread_priority,
-    shift_down, write_parent_console, CpuPresenter, Cursor, Event, GpuFrames, TaskbarProgress,
-    Waker, Window,
+    shift_down, write_parent_console, CpuPresenter, Cursor, Edge, Event, GpuFrames,
+    TaskbarProgress, Waker, Window,
 };
 
 #[cfg(test)]

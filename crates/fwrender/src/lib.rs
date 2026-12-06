@@ -51,5 +51,7 @@ pub use catalog::{
     JETBRAINS_MONO_LICENSE,
 };
 pub use cpu::{blend, CpuRenderer};
+#[cfg(any(windows, target_os = "linux"))]
+pub use event::Edge;
 pub use font::{default_fallbacks, system_font_dir, FontFile, FontRasterizer, Sharpening};
 pub use frame::{CellInstance, Frame, Highlight, Palette, STRIKE, UNDERLINE};

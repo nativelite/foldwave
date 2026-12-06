@@ -3,7 +3,7 @@
 
 use super::sys::*;
 use crate::cpu::CpuRenderer;
-pub use crate::event::{Cursor, Event, TaskbarProgress};
+pub use crate::event::{Cursor, Edge, Event, TaskbarProgress};
 use std::ffi::c_void;
 use std::io;
 use std::ops::Range;
@@ -679,6 +679,25 @@ impl Window {
             };
         }
     }
+
+    /// Whether the system draws the window's title bar and borders. Always
+    /// `true` on Windows; a Wayland desktop may leave them to the program,
+    /// which then draws its own and uses the four calls below.
+    pub fn has_title_bar(&self) -> bool {
+        true
+    }
+
+    /// Does nothing: Windows moves a window by its own title bar.
+    pub fn start_move(&self) {}
+
+    /// Does nothing: Windows resizes a window by its own borders.
+    pub fn start_resize(&self, _edge: Edge) {}
+
+    /// Does nothing: the title bar's own button does it.
+    pub fn toggle_maximized(&self) {}
+
+    /// Does nothing: the title bar's own button does it.
+    pub fn minimize(&self) {}
 
     /// The window's DPI (96 at 100 % scaling).
     pub fn dpi(&self) -> u32 {

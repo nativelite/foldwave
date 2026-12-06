@@ -318,9 +318,16 @@ Nothing above is assumed. These are the calls it needs:
     and default logs together; the convention would split them (settings
     under `~/.config`, logs under `~/.local/state`, which is where atrium
     keeps its sessions).
-14. **A title bar on GNOME.** GNOME draws none for an application. Our own,
-    in the grid like the instrument strip, or the `libdecor` library.
+14. ~~A title bar on GNOME.~~ **Built 2026-12-06** (design §8.9): our own,
+    the grid's top row, wherever the desktop draws none; no `libdecor`.
+    Checked on sway; not yet seen on GNOME.
 15. ~~Vulkan frames on Linux.~~ **Built 2026-11-18** (design §8.9): Vulkan
     images handed to the compositor as dmabufs. The Wayland half is checked
     against a compositor; the Vulkan export has not run, for want of a
     graphics device. It needs a first run on a machine with a GPU.
+16. **What the GPU costs in memory on Windows.** The founder saw foldwave at
+    74 MB beside Windows Terminal at 27 MB. On Linux the Vulkan driver in
+    the process was about 60 MiB of 70 (design §8.9); on Windows it is not
+    yet measured (`fwterm --backend cpu` would show the driver's share).
+    If it is the driver, the choices are to keep Vulkan and its price, or to
+    draw through Direct3D there, which Windows Terminal does. Not assumed.

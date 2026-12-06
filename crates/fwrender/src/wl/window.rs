@@ -17,8 +17,11 @@ use super::fractional_scale::{
 use super::keys;
 use super::linux_dmabuf::{zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1, ZwpLinuxDmabufV1};
 use super::viewporter::{WpViewport, WpViewporter};
+use super::xdg_decoration::{
+    zxdg_toplevel_decoration_v1, ZxdgDecorationManagerV1, ZxdgToplevelDecorationV1,
+};
 use crate::cpu::CpuRenderer;
-pub use crate::event::{Cursor, Event, TaskbarProgress};
+pub use crate::event::{Cursor, Edge, Event, TaskbarProgress};
 use crate::vk::{Dmabuf, FrameSink};
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_long, c_void};
@@ -303,6 +306,12 @@ struct Inner {
     /// scale on the buffer.
     viewport: Option<WpViewport>,
     fractional: Option<WpFractionalScaleV1>,
+    /// The desktop was asked to draw the title bar and borders, and this is
+    /// its answer: `true` once it has said it will.
+    decoration: Option<ZxdgToplevelDecorationV1>,
+    system_frame: bool,
+    /// The compositor shows the window maximized.
+    maximized: bool,
     configured: bool,
     /// Where the pointer is while it is over the window.
     pointer_at: Option<(i32, i32)>,
@@ -418,8 +427,17 @@ impl Inner {
             self.wm_base.pong(&mut self.conn, serial)?;
         } else if event.is_for(&self.toplevel) {
             match xdg_toplevel::Event::decode(event)? {
-                xdg_toplevel::Event::Configure { width, height, .. } => {
+                xdg_toplevel::Event::Configure {
+                    width,
+                    height,
+                    states,
+                } => {
                     self.pending = (width, height);
+                    // The states are 32-bit numbers, one after another.
+                    self.maximized = states.chunks_exact(4).any(|s| {
+                        u32::from_ne_bytes([s[0], s[1], s[2], s[3]])
+                            == xdg_toplevel::state::MAXIMIZED
+                    });
                 }
                 xdg_toplevel::Event::Close => self.push(Event::CloseRequested),
                 _ => {}
@@ -435,6 +453,10 @@ impl Inner {
             self.configured = true;
             // The compositor wants a frame for this state.
             self.push(Event::Paint);
+        } else if is(self.decoration.map(|d| d.id())) {
+            let zxdg_toplevel_decoration_v1::Event::Configure { mode } =
+                zxdg_toplevel_decoration_v1::Event::decode(event)?;
+            self.system_frame = mode == zxdg_toplevel_decoration_v1::mode::SERVER_SIDE;
         } else if is(self.fractional.map(|f| f.id())) {
             let wp_fractional_scale_v1::Event::PreferredScale { scale } =
                 wp_fractional_scale_v1::Event::decode(event)?;
@@ -699,12 +721,18 @@ impl Inner {
 /// The window is drawn by [`CpuPresenter`]. It appears on screen with its
 /// first frame, as Wayland windows do.
 ///
-/// **Not built yet:** a Vulkan frame in the window (Vulkan's own Wayland
-/// surface needs the C `libwayland-client`, which foldwave does not load),
-/// a title bar where the desktop draws none (GNOME; the window is then a
-/// bare rectangle), sizes on a scaled display (the surface is one pixel a
-/// point, so a desktop scaled to 200 % enlarges it), dropped files and
-/// pointer shapes.
+/// **Not built yet:** dropped files and pointer shapes.
+///
+/// **Sizes are in pixels**, as on Windows: [`Window::client_size`], every
+/// event's coordinates, and what a presenter is given. On a scaled display
+/// a pixel is finer than the compositor's point; [`Window::dpi`] says by how
+/// much, and the size asked for in [`Window::new`] is in points, so a window
+/// is the same size on screen whatever the scale.
+///
+/// **The title bar** is the desktop's where it draws one
+/// ([`Window::has_title_bar`]); elsewhere the window is a bare rectangle and
+/// the caller draws its own, with [`Window::start_move`] and the calls
+/// beside it.
 ///
 /// A window is used from the thread that created it; dropping it closes it.
 pub struct Window {
@@ -815,6 +843,20 @@ impl Window {
         };
         let xdg = wm_base.get_xdg_surface(&mut conn, surface)?;
         let toplevel = xdg.get_toplevel(&mut conn)?;
+        // The title bar and borders: the desktop is asked to draw them. One
+        // that has no such arrangement (GNOME) leaves them to the program;
+        // `FOLDWAVE_TITLE_BAR=own` does not ask, to see foldwave's own
+        // anywhere.
+        let own = std::env::var_os("FOLDWAVE_TITLE_BAR").is_some_and(|v| v == "own");
+        let decoration = match find("zxdg_decoration_manager_v1").filter(|_| !own) {
+            Some((name, _)) => {
+                let manager: ZxdgDecorationManagerV1 = registry.bind(&mut conn, name, 1)?;
+                let decoration = manager.get_toplevel_decoration(&mut conn, toplevel)?;
+                decoration.set_mode(&mut conn, zxdg_toplevel_decoration_v1::mode::SERVER_SIDE)?;
+                Some(decoration)
+            }
+            None => None,
+        };
         // A NUL inside the text would be refused: drop any.
         let title: String = title.chars().filter(|c| *c != '\0').collect();
         toplevel.set_title(&mut conn, &title)?;
@@ -847,6 +889,9 @@ impl Window {
             scale_heard: false,
             viewport,
             fractional,
+            decoration,
+            system_frame: false,
+            maximized: false,
             configured: false,
             pointer_at: None,
             button_down: false,
@@ -933,6 +978,74 @@ impl Window {
     /// The pointer's place in the window, while it is over it.
     pub fn pointer(&self) -> Option<(i32, i32)> {
         self.inner.borrow().pointer_at
+    }
+
+    /// Whether the desktop draws the window's title bar and borders. Where
+    /// it does not (GNOME, which leaves them to every program), the caller
+    /// draws its own and moves, resizes and maximizes the window with the
+    /// four calls below.
+    pub fn has_title_bar(&self) -> bool {
+        self.inner.borrow().system_frame
+    }
+
+    /// One of the requests a title bar makes of the compositor. Each needs
+    /// the seat and the serial of the click that asked.
+    fn frame_request(
+        &self,
+        ask: impl FnOnce(&mut Inner, WlSeat, u32) -> Result<(), wayland::Error>,
+    ) {
+        let inner = &mut *self.inner.borrow_mut();
+        let Some(seat) = inner.seat else { return };
+        let serial = inner.serial;
+        let sent = ask(inner, seat, serial).and_then(|()| inner.conn.flush());
+        if sent.is_err() {
+            inner.lose();
+        }
+    }
+
+    /// Let the user drag the window: called on a press on the title bar.
+    /// The compositor takes the pointer until the button comes up, so no
+    /// release reaches the window.
+    pub fn start_move(&self) {
+        self.frame_request(|inner, seat, serial| {
+            inner.button_down = false;
+            inner.toplevel.move_(&mut inner.conn, seat, serial)
+        });
+    }
+
+    /// Let the user drag an edge or corner: called on a press there.
+    pub fn start_resize(&self, edge: Edge) {
+        use xdg_toplevel::resize_edge as e;
+        let edges = match edge {
+            Edge::Top => e::TOP,
+            Edge::Bottom => e::BOTTOM,
+            Edge::Left => e::LEFT,
+            Edge::Right => e::RIGHT,
+            Edge::TopLeft => e::TOP_LEFT,
+            Edge::TopRight => e::TOP_RIGHT,
+            Edge::BottomLeft => e::BOTTOM_LEFT,
+            Edge::BottomRight => e::BOTTOM_RIGHT,
+        };
+        self.frame_request(|inner, seat, serial| {
+            inner.button_down = false;
+            inner.toplevel.resize(&mut inner.conn, seat, serial, edges)
+        });
+    }
+
+    /// Maximize the window, or put it back.
+    pub fn toggle_maximized(&self) {
+        self.frame_request(|inner, _, _| {
+            if inner.maximized {
+                inner.toplevel.unset_maximized(&mut inner.conn)
+            } else {
+                inner.toplevel.set_maximized(&mut inner.conn)
+            }
+        });
+    }
+
+    /// Minimize the window.
+    pub fn minimize(&self) {
+        self.frame_request(|inner, _, _| inner.toplevel.set_minimized(&mut inner.conn));
     }
 
     /// Dots per inch: 96 where a point is a pixel, and more by the display's
