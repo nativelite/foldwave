@@ -55,8 +55,17 @@ fn a_waker_ends_a_wait_from_another_thread() {
 
     let started = Instant::now();
     window.wait(Some(Duration::from_millis(30)), &mut events);
-    assert!(events.is_empty(), "nothing happened: {events:?}");
-    assert!(started.elapsed() >= Duration::from_millis(25), "it slept");
+    // A tiling desktop resizes this window as other tests open theirs:
+    // that is not what is tested here.
+    let quiet = events.is_empty();
+    assert!(
+        !events.contains(&Event::Woken),
+        "nobody woke it: {events:?}"
+    );
+    if quiet {
+        assert!(started.elapsed() >= Duration::from_millis(25), "it slept");
+    }
+    events.clear();
 
     let waker = window.waker();
     let thread = std::thread::spawn(move || {
@@ -64,9 +73,11 @@ fn a_waker_ends_a_wait_from_another_thread() {
         waker.wake();
     });
     let started = Instant::now();
-    window.wait(Some(Duration::from_secs(5)), &mut events);
+    while !events.contains(&Event::Woken) && started.elapsed() < Duration::from_secs(5) {
+        window.wait(Some(Duration::from_secs(5)), &mut events);
+    }
     thread.join().unwrap();
-    assert_eq!(events, [Event::Woken]);
+    assert!(events.contains(&Event::Woken), "{events:?}");
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "woken, not timed out"

@@ -79,6 +79,7 @@ mod ribbon;
 mod select;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod settings_ui;
+mod splash;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod strip;
 mod team;
@@ -135,6 +136,7 @@ mod app {
     use crate::ribbon;
     use crate::select::{self, Point, Selection};
     use crate::settings_ui;
+    use crate::splash;
     use crate::strip;
     use crate::team;
     use crate::theme::Theme;
@@ -2518,6 +2520,10 @@ keys:
         host_lines: Mutex<hostlines::HostLines>,
         /// Output since the last checkpoint sent to the log.
         since_checkpoint: AtomicU64,
+        /// The program has printed something to see (`splash::Scan`): its
+        /// pane's fold ends. In a pane host, told to the window with the
+        /// next update.
+        spoken: AtomicBool,
         /// Output in the log's current generation.
         gen_bytes: AtomicU64,
         /// The emulator is fed as output arrives. False while the pane is
@@ -2638,6 +2644,16 @@ keys:
         role: Option<String>,
         token: String,
         program: Vec<String>,
+        /// Shown until the program first speaks (`splash.rs`).
+        fold: Option<splash::Fold>,
+    }
+
+    /// What the window took to open and its renderer to start, for the
+    /// fold's caption.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct StartTimes {
+        window: Duration,
+        renderer: Duration,
     }
 
     impl Pane {
@@ -2701,6 +2717,81 @@ keys:
                         glyph,
                         fg: pen.palette.bg,
                         bg,
+                        flags: 0,
+                    },
+                );
+            }
+        }
+
+        /// The fold over the pane while its program has yet to speak
+        /// (`splash.rs`), after the pane is drawn: the disc in half blocks,
+        /// a cell two pixels, and its caption under it.
+        fn draw_fold(
+            &mut self,
+            now: Instant,
+            start: &StartTimes,
+            frame: &mut Frame,
+            pen: &mut Pen,
+        ) {
+            let staged = self.fold.as_mut().map(|f| (f.stage(now), f.waited(now)));
+            let Some((splash::Stage::Showing { open, t }, waited)) = staged else {
+                return;
+            };
+            if !self.visible() {
+                return;
+            }
+            let r = self.rect;
+            let back = pen.palette.bg;
+            let colours = splash::Colours {
+                back,
+                wave: pen.palette.indexed[5],
+                core: pen.theme.accent,
+            };
+            let slot = |ch: char, pen: &mut Pen| {
+                pen.atlas.slot(
+                    GlyphKey {
+                        ch,
+                        style: 0,
+                        part: GlyphPart::Single,
+                    },
+                    pen.raster,
+                )
+            };
+            let half = slot('▀', pen);
+            splash::draw(r.rows, r.cols, t, open, &colours, |row, col, up, low| {
+                frame.put(
+                    r.top + row,
+                    r.left + col,
+                    CellInstance {
+                        glyph: half,
+                        fg: up.unwrap_or(back),
+                        bg: low.unwrap_or(back),
+                        flags: 0,
+                    },
+                );
+            });
+            // The caption comes with the disc, not with the tear.
+            let Some((_, _, row)) = splash::place(r.rows, r.cols) else {
+                return;
+            };
+            if open < 0.5 {
+                return;
+            }
+            let program = self.program.first().map(String::as_str).unwrap_or("");
+            let (at, line) = splash::caption(program, waited, start.window, start.renderer, r.cols);
+            for (i, (ch, tone)) in line.into_iter().enumerate() {
+                let glyph = slot(ch, pen);
+                let fg = match tone {
+                    splash::Tone::Accent => pen.theme.accent,
+                    splash::Tone::Dim => pen.theme.dim,
+                };
+                frame.put(
+                    r.top + row,
+                    r.left + at + i,
+                    CellInstance {
+                        glyph,
+                        fg,
+                        bg: back,
                         flags: 0,
                     },
                 );
@@ -3544,12 +3635,18 @@ keys:
             let mut watcher = fwbench::terminal::Watcher::new();
             let mut scanner = ansi::MarkScanner::new();
             let mut alt_scanner = altscreen::Scanner::default();
+            let mut speech = Some(splash::Scan::default());
             let mut found = Vec::new();
             loop {
                 let n = match source(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
+                // The program's first words end its pane's fold.
+                if speech.as_mut().is_some_and(|s| s.feed(&buf[..n])) {
+                    speech = None;
+                    shared.spoken.store(true, Ordering::Release);
+                }
                 if let Some(session) = session.as_ref().and_then(Weak::upgrade) {
                     for reply in watcher.replies(&buf[..n]) {
                         // Where the cursor really is (the banner moved it),
@@ -3841,6 +3938,7 @@ keys:
                 host_lines: Mutex::new(hostlines::HostLines::default()),
                 host_died: AtomicBool::new(false),
                 since_checkpoint: AtomicU64::new(0),
+                spoken: AtomicBool::new(false),
                 gen_bytes: AtomicU64::new(0),
                 parsing: AtomicBool::new(true),
                 paused_at: AtomicU64::new(0),
@@ -3926,6 +4024,7 @@ keys:
                     role: how.role.clone(),
                     token: token.clone(),
                     program: program.clone(),
+                    fold: self.fold(),
                 });
             }
             let session = start_session(
@@ -3963,7 +4062,15 @@ keys:
                 role: how.role.clone(),
                 token: token.clone(),
                 program: program.clone(),
+                fold: self.fold(),
             })
+        }
+
+        /// A new pane's fold; none where a test or a benchmark reads the
+        /// frames (`--pipe`, `--stats`).
+        fn fold(&self) -> Option<splash::Fold> {
+            (!self.args.pipe && self.args.stats.is_none())
+                .then(|| splash::Fold::new(Instant::now()))
         }
     }
 
@@ -4054,6 +4161,9 @@ keys:
                     Ok(wire::FromHost::Update(u)) => {
                         if let Emu::Remote(m) = &mut *shared.term.lock().unwrap() {
                             m.apply(&u);
+                        }
+                        if u.spoken {
+                            shared.spoken.store(true, Ordering::Release);
                         }
                         // For --stats: output flowed until now.
                         let now = activity.epoch.elapsed().as_nanos() as u64;
@@ -4837,6 +4947,7 @@ keys:
     }
 
     fn start(args: &Args) -> io::Result<i32> {
+        let begun = Instant::now();
         choose_console_host(args)?;
         // The font: --font / --px, else the settings file's, else JetBrains
         // Mono at 16 px.
@@ -4847,6 +4958,7 @@ keys:
         // screen and drawn at the display's own pixels. (On Windows a font
         // size is in pixels as it always was here.)
         let window = Window::new(&args.title, args.size.0, args.size.1)?;
+        let window_took = begun.elapsed();
         let px = if cfg!(target_os = "linux") {
             px * window.dpi() as f32 / 96.0
         } else {
@@ -4871,6 +4983,7 @@ keys:
         let m = raster.metrics();
         let (w, h) = window.client_size();
         let mut atlas = Atlas::new(m, 2048, 2048);
+        let renderer_from = Instant::now();
         let mut surface = if args.backend == "vulkan" {
             match fwrender::vk::VkWindow::new(window, &atlas, fwrender::vk::PresentMode::Mailbox) {
                 Ok(v) => Surface::Vulkan(v),
@@ -4891,6 +5004,10 @@ keys:
             }
         };
 
+        let start_times = StartTimes {
+            window: window_took,
+            renderer: renderer_from.elapsed(),
+        };
         let mut gpu_faults = GpuFaults::default();
         // foldwave's icon, drawn at the sizes a window icon may need.
         let icons: Vec<(u32, Vec<u8>)> = icon::sizes_for(surface.window().dpi())
@@ -5169,6 +5286,32 @@ keys:
             }
         };
         loop {
+            // A pane whose program has yet to speak shows the fold
+            // (`splash.rs`): it closes at the program's first words, and
+            // while it shows its pane is drawn again every tick.
+            let mut fold_wait: Option<Duration> = None;
+            {
+                let now = Instant::now();
+                let since_draw = last_draw.map_or(splash::TICK, |t| t.elapsed());
+                for p in panes.iter_mut() {
+                    let Some(fold) = &mut p.fold else { continue };
+                    if p.shared.spoken.load(Ordering::Acquire)
+                        || p.shared.exited.load(Ordering::Acquire)
+                    {
+                        fold.close(now);
+                    }
+                    if fold.stage(now) == splash::Stage::Done {
+                        p.fold = None;
+                        p.shared.pending.store(true, Ordering::Release);
+                    } else if !p.visible() {
+                        // Behind a zoomed pane: it runs on unseen.
+                    } else if since_draw >= splash::TICK {
+                        p.shared.pending.store(true, Ordering::Release);
+                    } else {
+                        fold_wait = Some(splash::TICK - since_draw);
+                    }
+                }
+            }
             // Sleep until an event, new output, or the next allowed frame.
             let due = layout_dirty
                 || panes
@@ -5197,6 +5340,10 @@ keys:
                         .unwrap_or(Duration::MAX)
                         .min(at.saturating_duration_since(Instant::now())),
                 ),
+                None => timeout,
+            };
+            let timeout = match fold_wait {
+                Some(wait) => Some(timeout.unwrap_or(Duration::MAX).min(wait)),
                 None => timeout,
             };
             let timeout = match channel_recheck {
@@ -6602,6 +6749,7 @@ keys:
                         .map(|(_, s)| s);
                     p.draw(p.id == focus, sel, args.pipe, ribbon, &mut frame, &mut pen);
                     p.draw_badge(&mut frame, &mut pen);
+                    p.draw_fold(Instant::now(), &start_times, &mut frame, &mut pen);
                     drew = true;
                 }
             }
@@ -7376,6 +7524,7 @@ keys:
                 host_lines: Mutex::new(hostlines::HostLines::default()),
                 host_died: AtomicBool::new(false),
                 since_checkpoint: AtomicU64::new(0),
+                spoken: AtomicBool::new(false),
                 gen_bytes: AtomicU64::new(0),
                 parsing: AtomicBool::new(parsing),
                 paused_at: AtomicU64::new(0),

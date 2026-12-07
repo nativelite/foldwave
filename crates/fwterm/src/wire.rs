@@ -101,6 +101,9 @@ pub struct Update {
     /// The mouse reporting it asked for (`?1000`/`?1002`/`?1003`, `?1006`).
     pub mouse: vterm::MouseTracking,
     pub mouse_sgr: bool,
+    /// The program has printed something to see (`splash::Scan`), by this
+    /// update: the host sets it, and the pane's fold ends.
+    pub spoken: bool,
     /// Every row's wrap mark (it ran on into the next row), top first.
     pub wrapped: Vec<bool>,
     /// Rows that changed, with their cells.
@@ -221,6 +224,7 @@ impl Sender {
             bracketed_paste: modes.1,
             mouse: modes.2,
             mouse_sgr: modes.3,
+            spoken: false,
             wrapped: self.wrapped.clone(),
             rows: changed,
             cursor,
@@ -569,7 +573,8 @@ impl FromHost {
                         | (u.cursor_visible as u8) << 1
                         | (u.bracketed_paste as u8) << 2
                         | tracking << 3
-                        | (u.mouse_sgr as u8) << 5,
+                        | (u.mouse_sgr as u8) << 5
+                        | (u.spoken as u8) << 6,
                 );
                 b.extend_from_slice(&u.size.0.to_le_bytes());
                 b.extend_from_slice(&u.size.1.to_le_bytes());
@@ -689,6 +694,7 @@ impl FromHost {
                         _ => vterm::MouseTracking::Motion,
                     },
                     mouse_sgr: flags & 32 != 0,
+                    spoken: flags & 64 != 0,
                     wrapped,
                     rows,
                     cursor,
@@ -1068,6 +1074,7 @@ mod tests {
             bracketed_paste: true,
             mouse: vterm::MouseTracking::Drag,
             mouse_sgr: true,
+            spoken: true,
             wrapped: vec![true],
             rows: vec![(
                 0,
