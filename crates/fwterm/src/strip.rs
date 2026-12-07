@@ -44,6 +44,7 @@ pub fn glyph(s: Status) -> (char, Kind) {
         Status::Waiting => ('\u{25C6}', Kind::Bad),   // ◆
         Status::Finished => ('\u{2713}', Kind::Good), // ✓
         Status::Failed => ('\u{2717}', Kind::Bad),    // ✗
+        Status::Idle => ('\u{25CF}', Kind::Label),    // ● dim
     }
 }
 
@@ -130,6 +131,20 @@ pub fn line(r: &Readings) -> Vec<(char, Kind)> {
         .into_iter()
         .flat_map(|(s, k)| s.chars().map(move |c| (c, k)).collect::<Vec<_>>())
         .collect()
+}
+
+/// The strip as text for `FOLDWAVE_TRACE_STRIP`: each agent glyph followed by
+/// its kind in brackets (`●[Value]` working, `●[Label]` idle), since the
+/// glyph alone does not say.
+pub fn trace_text(line: &[(char, Kind)]) -> String {
+    let mut s = String::new();
+    for &(c, k) in line {
+        s.push(c);
+        if matches!(c, '\u{25CF}' | '\u{25C6}' | '\u{2713}' | '\u{2717}') {
+            s.push_str(&format!("[{k:?}]"));
+        }
+    }
+    s.trim_end().to_string()
 }
 
 /// The two buttons at the strip's right end, for whoever does not know the

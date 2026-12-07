@@ -89,6 +89,8 @@ mod seq;
 mod settings_ui;
 mod splash;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod status;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod strip;
 mod team;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -148,6 +150,7 @@ mod app {
     use crate::select::{self, Point, Selection};
     use crate::settings_ui;
     use crate::splash;
+    use crate::status;
     use crate::strip;
     use crate::team;
     use crate::theme::Theme;
@@ -2085,14 +2088,61 @@ keys:
     fn all_asks<'a>(
         report: &'a agents::Report,
         bells: &'a [agents::Ask],
+        statuses: &'a [agents::Ask],
     ) -> std::borrow::Cow<'a, [agents::Ask]> {
-        if bells.is_empty() {
+        if bells.is_empty() && statuses.is_empty() {
             std::borrow::Cow::Borrowed(&report.asks)
         } else {
             let mut all = report.asks.clone();
             all.extend_from_slice(bells);
+            all.extend_from_slice(statuses);
             std::borrow::Cow::Owned(all)
         }
+    }
+
+    /// What the panes' programs say of themselves (OSC 7501, design §8.7d
+    /// W3): a presence for each pane whose program reports, named by its
+    /// app, and an ask for each that is blocked, done or failed and not yet
+    /// looked at since (a pane with the focus is looked at).
+    fn status_view(panes: &[Pane]) -> (Vec<agents::Ask>, Vec<agents::Agent>) {
+        use status::State;
+        let (mut asks, mut present) = (Vec::new(), Vec::new());
+        for p in panes {
+            let seq = p.shared.status_seq.load(Ordering::Acquire);
+            let Some(s) = p.shared.status.lock().unwrap().clone() else {
+                continue;
+            };
+            present.push(agents::Agent {
+                pane: p.id,
+                role: s.who().to_string(),
+                status: match s.state {
+                    State::Idle => agents::Status::Idle,
+                    State::Working => agents::Status::Running,
+                    State::Blocked => agents::Status::Waiting,
+                    State::Done => agents::Status::Finished,
+                    State::Error => agents::Status::Failed,
+                },
+            });
+            let kind = match s.state {
+                State::Blocked => agents::AskKind::Decision,
+                State::Done => agents::AskKind::Finished,
+                State::Error => agents::AskKind::Failed,
+                State::Idle | State::Working => continue,
+            };
+            if seq != p.status_seen {
+                asks.push(agents::Ask {
+                    pane: p.id,
+                    // A key of its own: 1 is no atrium's pid, and 0 is the
+                    // bell's.
+                    key: (1, p.id as u64, seq),
+                    kind,
+                    from: Some(s.who().to_string()),
+                    text: s.text(),
+                    ts_ms: 0,
+                });
+            }
+        }
+        (asks, present)
     }
 
     fn newest_ask(
@@ -2551,6 +2601,10 @@ keys:
         /// The keyboard modes the program asked for (`keymode::Mode`,
         /// packed): from the pane's reader, or an isolated pane's host.
         keymode: AtomicU8,
+        /// What the pane shows of its program's own status (OSC 7501,
+        /// design §8.7d W3), and a count of its changes.
+        status: Mutex<Option<status::Summary>>,
+        status_seq: AtomicU64,
     }
 
     /// When output flowed, across every pane, for `--stats`.
@@ -2651,6 +2705,10 @@ keys:
         restarts: Vec<Instant>,
         /// What the program said rather than drew, as shown (§8.7c).
         attention: attention::Attention,
+        /// The program's own status as last looked at (`Shared::status_seq`
+        /// when the pane last had the focus): a blocked, done or failed
+        /// status newer than this is an ask (design §8.7d, W3).
+        status_seen: u64,
         /// Claude Code's teams (§8.7c, slice 4): the pane that spawned this
         /// one over the channel, the role it was given, its token, and the
         /// program it runs (a restarted host runs it again).
@@ -3681,9 +3739,15 @@ keys:
                 // feature probes), read whether or not the pane is parsing
                 // (design §8.7d, W1 and W2).
                 let replies = answers.feed(&buf[..n]);
-                let mode = answers.key_mode().packed();
-                if shared.keymode.swap(mode, Ordering::AcqRel) != mode {
-                    shared.pending.store(true, Ordering::Release);
+                // Both reach the window (or a host's loop) through the
+                // `pending` and wake every chunk ends with; setting `pending`
+                // here would make that wake be skipped.
+                shared
+                    .keymode
+                    .store(answers.key_mode().packed(), Ordering::Release);
+                if let Some(s) = answers.take_status() {
+                    *shared.status.lock().unwrap() = s;
+                    shared.status_seq.fetch_add(1, Ordering::AcqRel);
                 }
                 if let Some(session) = session.as_ref().and_then(Weak::upgrade) {
                     // Before the Watcher's: a probe is answered before the
@@ -3988,6 +4052,8 @@ keys:
                 catching_up: AtomicBool::new(false),
                 want: AtomicBool::new(false),
                 keymode: AtomicU8::new(0),
+                status: Mutex::new(None),
+                status_seq: AtomicU64::new(0),
             });
             let (log, pane_dir) = match &self.logs.store {
                 // The pane host logs; this window only reads the logs.
@@ -4064,6 +4130,7 @@ keys:
                     row_lines: Vec::new(),
                     restarts: Vec::new(),
                     attention: attention::Attention::default(),
+                    status_seen: 0,
                     parent: how.parent,
                     role: how.role.clone(),
                     token: token.clone(),
@@ -4102,6 +4169,7 @@ keys:
                 row_lines: Vec::new(),
                 restarts: Vec::new(),
                 attention: attention::Attention::default(),
+                status_seen: 0,
                 parent: how.parent,
                 role: how.role.clone(),
                 token: token.clone(),
@@ -4265,6 +4333,10 @@ keys:
                     Ok(wire::FromHost::KeyMode(m)) => {
                         shared.keymode.store(m, Ordering::Release);
                     }
+                    Ok(wire::FromHost::Status(s)) => {
+                        *shared.status.lock().unwrap() = s;
+                        shared.status_seq.fetch_add(1, Ordering::AcqRel);
+                    }
                     Ok(wire::FromHost::Notice(n)) => {
                         shared.notices.lock().unwrap().push(n);
                     }
@@ -4279,6 +4351,9 @@ keys:
                         // window restarts it (see `Spawner::restart`). The
                         // new program starts with no keyboard modes asked for.
                         shared.keymode.store(0, Ordering::Release);
+                        if shared.status.lock().unwrap().take().is_some() {
+                            shared.status_seq.fetch_add(1, Ordering::AcqRel);
+                        }
                         shared.host_died.store(true, Ordering::Release);
                         wake();
                         return;
@@ -5217,6 +5292,9 @@ keys:
         // FOLDWAVE_TRACE_START: say what the start took once a program
         // has spoken, for whoever is finding out where a slow start goes.
         let mut trace_start = std::env::var_os("FOLDWAVE_TRACE_START").is_some();
+        // FOLDWAVE_TRACE_STRIP=FILE: append each new strip line to FILE, so a
+        // check can read what the strip showed without capturing the screen.
+        let trace_strip = std::env::var_os("FOLDWAVE_TRACE_STRIP").map(PathBuf::from);
         let mut first_frame: Option<Duration> = None;
         let waker = surface.window().waker();
         // Claude Code's teams (§8.7c, slice 4): the host channel the panes'
@@ -5278,6 +5356,10 @@ keys:
         // drive's free space (read every 5 s).
         let mut strip_line: Vec<(char, strip::Kind)> = Vec::new();
         let mut strip_next = Instant::now();
+        // The panes' status changes the strip was last read with: a change
+        // reads it again at once, since the window may sleep until the next
+        // event and a status that then holds still would wait for it.
+        let mut strip_statuses = 0u64;
         // The strip button under the pointer, and the one the strip was
         // last drawn with.
         let mut hover: Option<strip::Button> = None;
@@ -6233,7 +6315,8 @@ keys:
                         // finished or failed; else the next one waiting),
                         // zooming to it if another pane is zoomed.
                         if vk == 0x4A && ctrl && shift {
-                            let asks = all_asks(&report, &bell_asks);
+                            let (status_asks, _) = status_view(&panes);
+                            let asks = all_asks(&report, &bell_asks, &status_asks);
                             let target = agents::next_to_show(&asks, &looked_at, focus).cloned();
                             if let Some(d) = target {
                                 if panes.iter().any(|p| p.id == d.pane) {
@@ -6833,8 +6916,11 @@ keys:
             // Agents' open decisions, when they change; the panes' root
             // processes for the watcher, now and then.
             while let Ok(open) = decisions_rx.try_recv() {
+                let (status_asks, _) = status_view(&panes);
                 looked_at.retain(|k| {
-                    open.asks.iter().any(|d| d.key == *k) || bell_asks.iter().any(|d| d.key == *k)
+                    open.asks.iter().any(|d| d.key == *k)
+                        || bell_asks.iter().any(|d| d.key == *k)
+                        || status_asks.iter().any(|d| d.key == *k)
                 });
                 report = open;
                 layout_dirty = true;
@@ -6985,8 +7071,12 @@ keys:
                         }
                     }
                 }
-                // A bell's ask is answered by looking at its pane.
+                // A bell's ask is answered by looking at its pane, and so is
+                // a program's status (design §8.7d, W3).
                 bell_asks.retain(|a| a.pane != focus && panes.iter().any(|p| p.id == a.pane));
+                if let Some(p) = panes.iter_mut().find(|p| p.id == focus) {
+                    p.status_seen = p.shared.status_seq.load(Ordering::Acquire);
+                }
                 let want = panes
                     .iter()
                     .find(|p| p.id == focus)
@@ -7038,8 +7128,16 @@ keys:
             }
             // The instrument strip, over the grid's top row (the second,
             // under foldwave's own title bar): its readings at most twice a
-            // second, drawn when they change.
-            if strip_rows > 0 && (relayout || Instant::now() >= strip_next) {
+            // second, drawn when they change; at once when a program's status
+            // changed.
+            let statuses: u64 = panes
+                .iter()
+                .map(|p| p.shared.status_seq.load(Ordering::Acquire))
+                .sum();
+            if strip_rows > 0
+                && (relayout || Instant::now() >= strip_next || statuses != strip_statuses)
+            {
+                strip_statuses = statuses;
                 strip_next = Instant::now() + Duration::from_millis(500);
                 if log_free
                     .as_ref()
@@ -7067,6 +7165,7 @@ keys:
                     .map(|p| !p.shared.host_died.load(Ordering::Acquire))
                     .collect();
                 let share = cpu_share.load(Ordering::Acquire);
+                let (status_asks, status_agents) = status_view(&panes);
                 let readings = strip::Readings {
                     panes: panes.len(),
                     focus: panes
@@ -7089,15 +7188,37 @@ keys:
                     },
                     hosts: (!isolated.is_empty())
                         .then(|| (isolated.iter().filter(|&&up| up).count(), isolated.len())),
-                    agents: agents_by_pane(&report.agents, &panes),
+                    agents: agents_by_pane(
+                        &report
+                            .agents
+                            .iter()
+                            .cloned()
+                            .chain(status_agents)
+                            .collect::<Vec<_>>(),
+                        &panes,
+                    ),
                     decisions: report
                         .asks
                         .iter()
                         .filter(|a| a.kind == agents::AskKind::Decision)
                         .count(),
-                    ask: newest_ask(&all_asks(&report, &bell_asks), &looked_at, &panes),
+                    ask: newest_ask(
+                        &all_asks(&report, &bell_asks, &status_asks),
+                        &looked_at,
+                        &panes,
+                    ),
                 };
                 let line = strip::line(&readings);
+                if let Some(path) = trace_strip.as_deref().filter(|_| line != strip_line) {
+                    use std::io::Write as _;
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                    {
+                        let _ = writeln!(f, "{}", strip::trace_text(&line));
+                    }
+                }
                 if relayout || line != strip_line || hover != drawn_hover {
                     draw_strip(&line, grid_cols, hover, title_rows, &mut frame, &mut pen);
                     strip_line = line;
@@ -7191,7 +7312,8 @@ keys:
             // Without the strip, a decision not yet looked at shows on the
             // bottom row instead (the search and paste bars come first).
             if strip_rows == 0 && find_bar.is_none() && paste_ask.is_none() && toast.is_none() {
-                let asks = all_asks(&report, &bell_asks);
+                let (status_asks, _) = status_view(&panes);
+                let asks = all_asks(&report, &bell_asks, &status_asks);
                 if let Some(ask) = newest_ask(&asks, &looked_at, &panes) {
                     let text = format!(" AGENT › Ctrl+Shift+J · {ask}");
                     draw_bar(
@@ -7723,6 +7845,8 @@ keys:
                 catching_up: AtomicBool::new(false),
                 want: AtomicBool::new(false),
                 keymode: AtomicU8::new(0),
+                status: Mutex::new(None),
+                status_seq: AtomicU64::new(0),
             })
         }
 

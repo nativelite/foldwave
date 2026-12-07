@@ -59,6 +59,9 @@ pub enum FromHost {
     /// The keyboard modes the program asked for changed
     /// (`keymode::Mode::packed`): the window encodes keys by them.
     KeyMode(u8),
+    /// What the pane shows of its program's own status changed (OSC 7501,
+    /// `status::Summary`); `None`: nothing any more.
+    Status(Option<crate::status::Summary>),
 }
 
 /// To the host.
@@ -367,6 +370,7 @@ const T_HISTORY: u8 = 4;
 const T_BLOCK: u8 = 5;
 const T_NOTICE: u8 = 6;
 const T_KEYMODE: u8 = 7;
+const T_STATUS: u8 = 8;
 const T_INPUT: u8 = 11;
 const T_RESIZE: u8 = 12;
 const T_SHED: u8 = 13;
@@ -664,6 +668,35 @@ impl FromHost {
                 b.push(*m);
                 T_KEYMODE
             }
+            FromHost::Status(s) => {
+                use crate::status::{Kind, State};
+                if let Some(s) = s {
+                    b.push(1);
+                    b.push(match s.state {
+                        State::Idle => 0,
+                        State::Working => 1,
+                        State::Done => 2,
+                        State::Error => 3,
+                        State::Blocked => 4,
+                    });
+                    b.push(match s.kind {
+                        None => 0,
+                        Some(Kind::Permission) => 1,
+                        Some(Kind::Question) => 2,
+                        Some(Kind::Auth) => 3,
+                    });
+                    for text in [&s.app, &s.msg] {
+                        let t = text.as_deref().map(str::as_bytes);
+                        b.push(t.is_some() as u8);
+                        let t = t.unwrap_or_default();
+                        b.extend_from_slice(&(t.len() as u16).to_le_bytes());
+                        b.extend_from_slice(t);
+                    }
+                } else {
+                    b.push(0);
+                }
+                T_STATUS
+            }
         };
         write_frame(w, tag, &b)
     }
@@ -765,6 +798,42 @@ impl FromHost {
                 })
             }
             T_KEYMODE => FromHost::KeyMode(b.u8()?),
+            T_STATUS => {
+                use crate::status::{Kind, State, Summary};
+                FromHost::Status(if b.u8()? == 0 {
+                    None
+                } else {
+                    let state = match b.u8()? {
+                        0 => State::Idle,
+                        1 => State::Working,
+                        2 => State::Done,
+                        3 => State::Error,
+                        4 => State::Blocked,
+                        _ => return Err(bad()),
+                    };
+                    let kind = match b.u8()? {
+                        0 => None,
+                        1 => Some(Kind::Permission),
+                        2 => Some(Kind::Question),
+                        3 => Some(Kind::Auth),
+                        _ => return Err(bad()),
+                    };
+                    let mut text = || -> io::Result<Option<String>> {
+                        let some = b.u8()? != 0;
+                        let n = b.u16()? as usize;
+                        let s = std::str::from_utf8(b.take(n)?).map_err(|_| bad())?;
+                        Ok(some.then(|| s.to_string()))
+                    };
+                    let app = text()?;
+                    let msg = text()?;
+                    Some(Summary {
+                        state,
+                        kind,
+                        app,
+                        msg,
+                    })
+                })
+            }
             T_BLOCK => {
                 let generation = b.u32()?;
                 let block = b.u64()?;
@@ -1055,6 +1124,19 @@ mod tests {
                 percent: 100,
             }),
             FromHost::KeyMode(0x81),
+            FromHost::Status(None),
+            FromHost::Status(Some(crate::status::Summary {
+                state: crate::status::State::Blocked,
+                kind: Some(crate::status::Kind::Permission),
+                app: Some("claude-code".into()),
+                msg: Some("Allow Bash(cargo test)? ok".into()),
+            })),
+            FromHost::Status(Some(crate::status::Summary {
+                state: crate::status::State::Done,
+                kind: None,
+                app: None,
+                msg: Some(String::new()),
+            })),
         ];
         for m in &msgs {
             let mut b = Vec::new();

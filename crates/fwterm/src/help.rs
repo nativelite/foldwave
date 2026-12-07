@@ -36,7 +36,9 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "Ctrl+Shift+J",
         "show the pane of an agent waiting on a decision (atrium's bus; the \
-         instrument strip counts them), then the next",
+         instrument strip counts them), or of a program that says it waits \
+         on you, finished or failed (OSC 7501: Claude Code 2.1.295 and \
+         later), or of a bell; then the next",
     ),
     (
         "Ctrl+Up/Down",

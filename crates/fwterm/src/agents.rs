@@ -214,6 +214,11 @@ impl Ask {
     pub fn label(&self) -> String {
         let who = self.from.as_deref().unwrap_or("an agent");
         match self.kind {
+            // With no text (a program's status with no message), the
+            // first words say it all.
+            AskKind::Decision if self.text.is_empty() => format!("{who} waits on you"),
+            AskKind::Finished if self.text.is_empty() => format!("{who} finished"),
+            AskKind::Failed if self.text.is_empty() => format!("{who} failed"),
             AskKind::Decision => format!("{who}: {}", self.text),
             AskKind::Finished => format!("{who} finished: {}", self.text),
             AskKind::Failed => format!("{who} failed: {}", self.text),
@@ -231,6 +236,9 @@ pub enum Status {
     Waiting,
     Finished,
     Failed,
+    /// At rest, waiting for the next instruction (a program's own status,
+    /// OSC 7501 `idle`; atrium's bus has no such word).
+    Idle,
 }
 
 /// The status a `status=` word means. atrium's fleet rules have agents post
@@ -589,6 +597,32 @@ pub fn watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ask_without_text_reads_whole() {
+        let ask = |kind, text: &str| Ask {
+            pane: 0,
+            key: (1, 0, 1),
+            kind,
+            from: Some("claude-code".into()),
+            text: text.into(),
+            ts_ms: 0,
+        };
+        assert_eq!(ask(AskKind::Finished, "").label(), "claude-code finished");
+        assert_eq!(ask(AskKind::Failed, "").label(), "claude-code failed");
+        assert_eq!(
+            ask(AskKind::Decision, "").label(),
+            "claude-code waits on you"
+        );
+        assert_eq!(
+            ask(AskKind::Decision, "Allow Bash(ls)?").label(),
+            "claude-code: Allow Bash(ls)?"
+        );
+        assert_eq!(
+            ask(AskKind::Finished, "Tests pass").label(),
+            "claude-code finished: Tests pass"
+        );
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(

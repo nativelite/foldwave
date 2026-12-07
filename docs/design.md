@@ -2323,6 +2323,49 @@ no replies of its own. *Not checked:* a theme change reaching a running pane
 host in a window (the message is unit-tested on the wire), and XTGETTCAP,
 which is still unanswered.
 
+**W3, built 2026-12-07.** [`status.rs`](../crates/fwterm/src/status.rs)
+reads the Program Status Protocol, revision 0.4. Reports are parsed with
+the specification's limits (4096-byte sequence, 2048-byte message, 64
+records a pane), its own base64 decoder, a whole report refused for a
+control character or bad base64, and invisible formatting taken out of
+text shown outside the grid. A pane keeps records by id, with clearing
+beneath an id, app inherited from an ancestor, and the least recently
+updated record dropped past the cap. It shows one summary, the record that
+most needs the human: blocked, then error, done, working, idle. The probe
+scan follows the reports over every byte, so a hidden, shed pane's agent
+still reports. It answers `OSC 7501 ; ?` with `OSC 7501 ; ?`. A shell
+prompt (OSC 133 A) ends working and blocked records, and RIS ends all of
+them. A pane host sends the summary when it changes (`FromHost::Status`,
+tag 8), and a crashed host clears it. The window shows each reporting
+pane's program in the strip's AGENTS roster, named by its app: a dim ● for
+idle, ● working, ◆ blocked, ✓ done, ✗ error. A blocked, done or error
+summary is an ask (Ctrl+Shift+J, the strip's ask line) until its pane has
+had the focus, and again when it changes, as a bell's is. Two fixes came
+out of the check. The strip is now read again as soon as a status changes:
+the window may sleep until the next event, so a status that then held
+still showed late or not at all. And the reader no longer sets `pending`
+before the end of its chunk: that made the chunk's own wake be skipped, so
+an in-process pane's status-only output never woke the window (W1's
+keyboard modes had the same flaw, with no visible effect).
+`FOLDWAVE_TRACE_STRIP=FILE` appends each new strip line to FILE, so a check
+can read the strip without a screen capture. *Checked:* 12 new unit tests,
+gate green (487), and a Linux type check. In a window, with `--panes 2`, a
+probe in each pane reported working, blocked (permission, "Allow
+Bash(ls)?"), done ("Tests pass") and idle. On both lanes the strip read
+● ●, ◆ ◆, ✓ ✓, then dim ● ●, and only the pane without the focus asked:
+`CTRL+SHIFT+J › probe: Allow Bash(ls)? (fwterm pane 2)`, then
+`probe finished: Tests pass (fwterm pane 2)`, gone at idle. **Claude Code
+2.1.325 in a pane, no atrium:** it asked `OSC 7501 ; ?` once and, answered,
+reported `idle`, `working` and `done` with `app=claude-code`. The strip
+showed a dim ●, then ●, then ✓, for the prompt "Run the shell command:
+echo hi", which ran without asking (manual mode allowed it), so a real
+`blocked` was not seen. Keys went in as posted characters, not real input.
+*Not checked:* a real Claude Code permission prompt as ◆; Ctrl+Shift+J
+pressed for a status ask (it goes through the same `next_to_show` as the
+others); whether Claude Code then drops its title glyph (the research pass's
+claim). OSC 9;4 is not mapped onto the records, which the specification
+allows.
+
 **After W1-W4 (proposals, not ordered).**
 - *An unread queue.* A ring on each pane with something unread (a 7501
   status, OSC 9, the bell) and one key for the newest, as cmux has.

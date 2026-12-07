@@ -58,6 +58,8 @@ pub fn run(args: &Args) -> io::Result<i32> {
         catching_up: AtomicBool::new(false),
         want: AtomicBool::new(false),
         keymode: AtomicU8::new(0),
+        status: Mutex::new(None),
+        status_seq: AtomicU64::new(0),
     });
     // To the window: updates from the loop below, history from the input
     // thread, blocks from the logger; one whole message at a time.
@@ -214,6 +216,8 @@ pub fn run(args: &Args) -> io::Result<i32> {
     let mut last = Instant::now() - UPDATE_EVERY;
     // The keyboard modes last told to the window (none asked for at first).
     let mut sent_mode = 0u8;
+    // The status changes told to the window.
+    let mut sent_status = 0u64;
     loop {
         {
             let mut ready = signal.0.lock().unwrap();
@@ -263,6 +267,12 @@ pub fn run(args: &Args) -> io::Result<i32> {
         if mode != sent_mode {
             FromHost::KeyMode(mode).write(&mut *o)?;
             sent_mode = mode;
+        }
+        let seq = shared.status_seq.load(Ordering::Acquire);
+        if seq != sent_status {
+            let s = shared.status.lock().unwrap().clone();
+            FromHost::Status(s).write(&mut *o)?;
+            sent_status = seq;
         }
         if let Some(u) = update {
             FromHost::Update(u).write(&mut *o)?;

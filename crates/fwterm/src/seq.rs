@@ -5,12 +5,12 @@
 //!
 //! Nothing is allocated for a sequence: each is handed to the caller as
 //! slices of the chunk. Only a sequence cut off at the end of a chunk is
-//! copied, to be finished with the next one, and only while it is short
-//! ([`CARRY_MAX`]): the queries and mode switches the scanners look for are
-//! all short, so a long one (a sixel image, a long title) is passed over.
+//! copied, to be finished with the next one, and only up to [`CARRY_MAX`]:
+//! the longest the scanners read is an OSC 7501 report, at most 4096 bytes
+//! by its specification, so anything longer (a sixel image) is passed over.
 
 /// Longest sequence carried from one chunk into the next.
-pub const CARRY_MAX: usize = 256;
+pub const CARRY_MAX: usize = 4096;
 
 /// A control sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,7 +250,7 @@ mod tests {
     #[test]
     fn a_long_sequence_is_passed_over_and_reading_goes_on() {
         let mut long = b"\x1b]0;".to_vec();
-        long.extend(std::iter::repeat_n(b'x', 1000));
+        long.extend(std::iter::repeat_n(b'x', 5000));
         long.extend_from_slice(b"\x07\x1b[?u");
         // Cut inside the long title: it is dropped, what follows is found.
         assert_eq!(seqs(&[&long[..10], &long[10..]]), vec!["CSI ?u"]);

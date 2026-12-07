@@ -18,11 +18,16 @@
 //! shown one does. DA1 and the cursor position are still the Watcher's
 //! (`fwbench::terminal`), which the reader asks after this, so these replies
 //! precede DA1's, as feature-detection handshakes (query, then DA1) need.
-//! OSC 7501's query is not answered yet: answering says the terminal shows
-//! programs' status, which W3 does.
+//!
+//! The same scan follows programs' status reports (OSC 7501, W3,
+//! `status`): `OSC 7501 ; ?` is answered `OSC 7501 ; ?`, each report updates
+//! the pane's records, a shell prompt (OSC 133 A) ends working and blocked
+//! records, and RIS ends them all. [`Scanner::take_status`] says when what
+//! the pane shows changed.
 
 use crate::keymode::{self, Mode};
 use crate::seq::{self, Seq, Tokenizer};
+use crate::status;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The theme's text and background colours (`0xRRGGBB`), packed: what OSC
@@ -93,6 +98,10 @@ pub struct Scanner {
     keys: keymode::Modes,
     /// Bit `i`: `TRACKED[i]` is set.
     set: u16,
+    /// The pane's status records (OSC 7501), and what it shows of them.
+    records: status::Records,
+    shown: Option<status::Summary>,
+    status_changed: bool,
 }
 
 impl Default for Scanner {
@@ -101,6 +110,9 @@ impl Default for Scanner {
             tok: Tokenizer::default(),
             keys: keymode::Modes::default(),
             set: defaults(),
+            records: status::Records::default(),
+            shown: None,
+            status_changed: false,
         }
     }
 }
@@ -109,17 +121,67 @@ impl Scanner {
     /// Reads `chunk`; returns the replies owed, in the order asked.
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
-        let (keys, set) = (&mut self.keys, &mut self.set);
+        let (keys, set, records) = (&mut self.keys, &mut self.set, &mut self.records);
+        let mut touched = false;
         self.tok.feed(chunk, |s| {
             keys.on(&s, &mut out);
             answer(set, &s, &mut out);
+            touched |= follow_status(records, &s, &mut out);
         });
+        if touched {
+            let now = self.records.summary();
+            if now != self.shown {
+                self.shown = now;
+                self.status_changed = true;
+            }
+        }
         out
     }
 
     /// The keyboard modes the program asked for.
     pub fn key_mode(&self) -> Mode {
         self.keys.mode()
+    }
+
+    /// What the pane shows of its program's status, if it changed since
+    /// the last call: `Some(None)` when nothing is to be shown any more.
+    pub fn take_status(&mut self) -> Option<Option<status::Summary>> {
+        std::mem::take(&mut self.status_changed).then(|| self.shown.clone())
+    }
+}
+
+/// OSC 7501 and what ends its records; true if the records may have
+/// changed.
+fn follow_status(records: &mut status::Records, s: &Seq, out: &mut Vec<u8>) -> bool {
+    match *s {
+        Seq::Ris => {
+            records.reset();
+            true
+        }
+        Seq::Osc { payload, bel } => {
+            if let Some(body) = payload.strip_prefix(b"7501;") {
+                if body == b"?" {
+                    out.extend_from_slice(b"\x1b]7501;?");
+                    out.extend_from_slice(if bel { b"\x07" } else { b"\x1b\\" });
+                    return false;
+                }
+                // ESC ] and the terminator around the payload.
+                let len = payload.len() + if bel { 3 } else { 4 };
+                match status::parse(body, len) {
+                    Some(r) => {
+                        records.apply(r);
+                        true
+                    }
+                    None => false,
+                }
+            } else if payload == b"133;A" || payload.starts_with(b"133;A;") {
+                records.prompt();
+                true
+            } else {
+                false
+            }
+        }
+        Seq::Csi { .. } => false,
     }
 }
 
@@ -335,6 +397,59 @@ mod tests {
             let mut r = s.feed(&stream[..cut]);
             r.extend(s.feed(&stream[cut..]));
             assert_eq!(r, b"\x1b[?2026;2$y\x1b[>0;10;1c", "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn program_status_is_followed_and_its_query_answered() {
+        let mut s = Scanner::default();
+        assert_eq!(ask(b"\x1b]7501;?\x1b\\"), "\x1b]7501;?\x1b\\");
+        assert_eq!(ask(b"\x1b]7501;?\x07"), "\x1b]7501;?\x07");
+        assert_eq!(s.take_status(), None, "nothing yet");
+        s.feed(b"\x1b]7501;state=working:app=claude-code\x1b\\");
+        let w = s.take_status().unwrap().unwrap();
+        assert_eq!(
+            (w.state, w.app.as_deref()),
+            (status::State::Working, Some("claude-code"))
+        );
+        assert_eq!(s.take_status(), None, "taken");
+        s.feed(b"\x1b]7501;state=working:app=claude-code\x1b\\");
+        assert_eq!(s.take_status(), None, "the same again is no change");
+        // "Allow?" in base64.
+        s.feed(b"\x1b]7501;state=blocked:kind=permission:app=claude-code:msg=QWxsb3c/\x07");
+        let b = s.take_status().unwrap().unwrap();
+        assert_eq!(
+            (b.state, b.msg.as_deref()),
+            (status::State::Blocked, Some("Allow?"))
+        );
+        // A shell prompt ends a blocked record.
+        s.feed(b"\x1b]133;A\x07");
+        assert_eq!(s.take_status(), Some(None));
+        s.feed(b"\x1b]7501;state=done\x1b\\");
+        assert_eq!(s.take_status().unwrap().unwrap().state, status::State::Done);
+        s.feed(b"\x1b]133;A\x07");
+        assert_eq!(s.take_status(), None, "a prompt leaves done");
+        s.feed(b"\x1bc");
+        assert_eq!(s.take_status(), Some(None), "RIS ends done too");
+        // Set and gone within one read: nothing changed.
+        s.feed(b"\x1b]7501;state=done\x1b\\\x1bc");
+        assert_eq!(s.take_status(), None);
+    }
+
+    #[test]
+    fn a_report_cut_across_reads_is_read_whole() {
+        let mut long = b"\x1b]7501;state=done:msg=".to_vec();
+        // "abc" 500 times: 2000 bytes of base64, 1500 decoded.
+        for _ in 0..500 {
+            long.extend_from_slice(b"YWJj");
+        }
+        long.extend_from_slice(b"\x1b\\");
+        for cut in [5, 100, 1500, long.len() - 1] {
+            let mut s = Scanner::default();
+            s.feed(&long[..cut]);
+            s.feed(&long[cut..]);
+            let d = s.take_status().unwrap().unwrap();
+            assert_eq!(d.state, status::State::Done, "cut at {cut}");
         }
     }
 }
