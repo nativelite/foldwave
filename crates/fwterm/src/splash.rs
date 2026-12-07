@@ -17,7 +17,7 @@
 //! half block, so a cell is two pixels, one above the other, each its own
 //! colour, and the pane is a small picture `cols` wide and `2 * rows` high.
 //!
-//! The window's first panes show it at once and whole, under two seconds;
+//! The window's first panes show it at once and whole, three seconds;
 //! in a pane opened later a program that speaks within [`GRACE`] never
 //! shows it. It takes no key and holds nothing back: the pane under it is
 //! live throughout.
@@ -27,15 +27,16 @@ use std::time::{Duration, Instant};
 /// A program this quick to speak is not waited for.
 pub const GRACE: Duration = Duration::from_millis(120);
 /// The sheet drawn out from the well and the name resolved, seen from above.
-pub const OPEN: Duration = Duration::from_millis(450);
+pub const OPEN: Duration = Duration::from_millis(600);
 /// When the view from above begins to turn.
-pub const TURN_AT: Duration = Duration::from_millis(500);
+pub const TURN_AT: Duration = Duration::from_millis(1300);
 /// The turn to 45 degrees.
-pub const TURN: Duration = Duration::from_millis(400);
-/// The least it shows before it folds: the view from above, then the turn.
-pub const SHOWN: Duration = Duration::from_millis(900);
+pub const TURN: Duration = Duration::from_millis(600);
+/// The least it shows before it folds: the view from above, long enough
+/// for the name to be read, then the turn.
+pub const SHOWN: Duration = Duration::from_millis(1900);
 /// The sheet folded and gone through, once the program has spoken.
-pub const THROUGH: Duration = Duration::from_millis(850);
+pub const THROUGH: Duration = Duration::from_millis(1100);
 /// The sheet drawing back into the well, for a program given up on.
 pub const CLOSE: Duration = Duration::from_millis(260);
 /// A program that never speaks is not waited for past this.
@@ -717,8 +718,8 @@ pub fn wordmark(t: f32, cols: usize) -> (usize, Vec<(char, Tone)>) {
         .chain(std::iter::once(' '))
         .enumerate()
         .map(|(i, ch)| {
-            let settles = 0.16 + i as f32 * 0.016;
-            if ch == ' ' || t < settles - 0.14 {
+            let settles = 0.25 + i as f32 * 0.025;
+            if ch == ' ' || t < settles - 0.2 {
                 (' ', Tone::Dim)
             } else if t < settles {
                 let n = hash(i as f32 * 31.0 + (t * 30.0).floor()) * SCRAMBLE.len() as f32;
@@ -845,25 +846,25 @@ mod tests {
         soon.close(at(160));
         soon.close(at(300)); // asked twice: the first stands
         soon.give_up(at(310)); // and it spoke: not given up on
-        assert_eq!(seen(&mut soon, 120 + 450), (1.0, 0.0));
-        assert_eq!(seen(&mut soon, 120 + 899), (1.0, 0.0));
-        let (open, half) = seen(&mut soon, 120 + 900 + 425);
+        assert_eq!(seen(&mut soon, 120 + 600), (1.0, 0.0));
+        assert_eq!(seen(&mut soon, 120 + 1899), (1.0, 0.0));
+        let (open, half) = seen(&mut soon, 120 + 1900 + 550);
         assert!(open == 1.0 && half > 0.4 && half < 0.6, "{half}");
-        assert_eq!(soon.stage(at(120 + 900 + 851)), Stage::Done);
+        assert_eq!(soon.stage(at(120 + 1900 + 1101)), Stage::Done);
         assert_eq!(soon.waited(at(5000)), Duration::from_millis(160));
         // A slow one goes through when its program speaks.
         let mut slow = Fold::new(t0);
-        assert_eq!(seen(&mut slow, 1999), (1.0, 0.0));
-        slow.close(at(2000));
-        assert!(seen(&mut slow, 2260).1 > 0.2);
-        assert_eq!(slow.stage(at(2851)), Stage::Done);
+        assert_eq!(seen(&mut slow, 2999), (1.0, 0.0));
+        slow.close(at(3000));
+        assert!(seen(&mut slow, 3300).1 > 0.2);
+        assert_eq!(slow.stage(at(4101)), Stage::Done);
         // The window's first panes: at once, counted from fwterm's start,
         // whole even for a program that spoke before the first frame.
         let mut first = Fold::new(at(200)).at_launch(t0);
         first.close(at(210));
         assert!(seen(&mut first, 201).0 < 0.1);
-        assert_eq!(seen(&mut first, 200 + 450 + 200), (1.0, 0.0));
-        assert_eq!(first.stage(at(200 + 900 + 851)), Stage::Done);
+        assert_eq!(seen(&mut first, 200 + 600 + 200), (1.0, 0.0));
+        assert_eq!(first.stage(at(200 + 1900 + 1101)), Stage::Done);
         assert_eq!(first.waited(at(900)), Duration::from_millis(210));
         // One that never speaks is let go: no arrival, the sheet draws back.
         let mut silent = Fold::new(t0);
@@ -873,9 +874,9 @@ mod tests {
         assert_eq!(silent.stage(at(30_400)), Stage::Done);
         // So is one that ended without a word.
         let mut ended = Fold::new(t0);
-        ended.give_up(at(1000));
-        assert!(seen(&mut ended, 1100).0 < 1.0);
-        assert_eq!(ended.stage(at(1281)), Stage::Done);
+        ended.give_up(at(3000));
+        assert!(seen(&mut ended, 3100).0 < 1.0);
+        assert_eq!(ended.stage(at(3261)), Stage::Done);
     }
 
     const COLOURS: Colours = Colours {
@@ -927,7 +928,7 @@ mod tests {
             "{well:?}"
         );
         // Turned, the well has depth: its bottom is seen lower.
-        let (_, turned, _) = picture(0.9, 1.0, 0.0);
+        let (_, turned, _) = picture(1.9, 1.0, 0.0);
         assert!(turned.0 > well.0 + 1, "{turned:?} below {well:?}");
         // Folded, the far point's light is there too, under the well's.
         let lights = |through: f32| {
@@ -1008,7 +1009,7 @@ mod tests {
     fn the_name_resolves_out_of_noise_and_stays() {
         let text = |t: f32| wordmark(t, 96).1.iter().map(|c| c.0).collect::<String>();
         assert_eq!(text(0.0).trim(), "");
-        let early = text(0.25);
+        let early = text(0.4);
         assert!(
             early.contains("[ F O") && !early.contains("W A V E"),
             "{early:?}"
@@ -1024,7 +1025,7 @@ mod tests {
         assert_eq!(line[1].1, Tone::Accent);
         assert_eq!(line[3].1, Tone::Plain);
         // Noise is the far sheet's colour.
-        let noisy = wordmark(0.25, 96).1;
+        let noisy = wordmark(0.4, 96).1;
         assert!(noisy.iter().any(|c| c.1 == Tone::Wave));
     }
 
