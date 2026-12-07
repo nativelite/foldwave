@@ -47,6 +47,7 @@ pub fn run(args: &Args) -> io::Result<i32> {
         pending: AtomicBool::new(true),
         exited: AtomicBool::new(false),
         since_checkpoint: AtomicU64::new(0),
+        spoken: AtomicBool::new(false),
         gen_bytes: AtomicU64::new(0),
         parsing: AtomicBool::new(true),
         paused_at: AtomicU64::new(0),
@@ -241,7 +242,10 @@ pub fn run(args: &Args) -> io::Result<i32> {
                     if t.has_notices() {
                         notices.extend(t.take_notices());
                     }
-                    sender.update(t)
+                    sender.update(t).map(|mut u| {
+                        u.spoken = shared.spoken.load(Ordering::Acquire);
+                        u
+                    })
                 }
                 Emu::Remote(_) => None,
             }

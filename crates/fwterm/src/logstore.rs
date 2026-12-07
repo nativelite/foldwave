@@ -78,6 +78,9 @@ pub struct Settings {
     /// `ribbon = off` hides the activity ribbon at each pane's right edge
     /// (on by default).
     pub ribbon: Option<bool>,
+    /// `fold = off`: no fold while a pane's program has yet to speak
+    /// (`splash.rs`; on by default).
+    pub fold: Option<bool>,
     /// `notify = bar|windows|off`: where a program's notification (`OSC 9`)
     /// shows: fwterm's bar (the default), also a Windows notification, or
     /// nowhere (design §8.7c, §11 row 21).
@@ -120,6 +123,7 @@ pub fn parse_settings(text: &str) -> Settings {
             "paste_warning" => s.paste_warning = on_off(v),
             "instruments" => s.instruments = on_off(v),
             "ribbon" => s.ribbon = on_off(v),
+            "fold" => s.fold = on_off(v),
             "notify" if ["bar", "windows", "off"].contains(&v) => s.notify = Some(v.to_string()),
             "font" if !v.is_empty() => s.font = Some(v.to_string()),
             "px" => s.px = v.parse::<u32>().ok().filter(|p| (4..=200).contains(p)),
@@ -567,6 +571,8 @@ mod tests {
         assert_eq!(parse_settings("").instruments, None);
         assert_eq!(parse_settings("ribbon = off\n").ribbon, Some(false));
         assert_eq!(parse_settings("").ribbon, None);
+        assert_eq!(parse_settings("fold = off\n").fold, Some(false));
+        assert_eq!(parse_settings("").fold, None);
         assert_eq!(
             parse_settings("notify = windows\n").notify.as_deref(),
             Some("windows")
