@@ -4641,8 +4641,13 @@ keys:
             );
         }
         if !args.quiet {
+            // A window of its own: nothing of setup's is handed on to it.
+            use std::process::Stdio;
             let started = std::process::Command::new(&p.exe)
                 .current_dir(&p.home)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .spawn();
             if let Err(e) = started {
                 tell(

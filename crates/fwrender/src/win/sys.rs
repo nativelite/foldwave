@@ -629,6 +629,10 @@ extern "system" {
     /// `ATTACH_PARENT_PROCESS` (u32::MAX) attaches to the parent's console.
     pub fn AttachConsole(process: u32) -> Bool;
     pub fn FreeConsole() -> Bool;
+    /// `STD_INPUT_HANDLE` (-10), `STD_OUTPUT_HANDLE` (-11) or
+    /// `STD_ERROR_HANDLE` (-12): what the process has for it, null if none.
+    pub fn GetStdHandle(which: u32) -> Handle;
+    pub fn SetStdHandle(which: u32, handle: Handle) -> Bool;
 }
 
 /// `s` as NUL-terminated UTF-16.

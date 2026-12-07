@@ -1285,7 +1285,16 @@ pub fn shift_down() -> bool {
 /// write, and detach again at once, so the terminal's Ctrl+C or closing
 /// never reaches this process. Returns false if the parent has no console
 /// (started from Explorer, say) or the write failed.
+///
+/// Attaching gives a process without standard handles the console's, and
+/// detaching closes them but leaves the process holding their numbers: a
+/// program started afterwards would be handed handles that are no longer
+/// there, and Windows refuses to start it ("The handle is invalid"). So the
+/// three are put back as they were.
 pub fn write_parent_console(text: &str) -> bool {
+    const STANDARD: [u32; 3] = [-10i32 as u32, -11i32 as u32, -12i32 as u32];
+    // SAFETY: no preconditions; null where the process has none.
+    let before = STANDARD.map(|which| unsafe { GetStdHandle(which) });
     // SAFETY: no preconditions; fails harmlessly if already attached or if
     // the parent has no console.
     if unsafe { AttachConsole(u32::MAX) } == 0 {
@@ -1298,6 +1307,10 @@ pub fn write_parent_console(text: &str) -> bool {
         .is_ok();
     // SAFETY: attached just above; the CONOUT$ handle is already closed.
     unsafe { FreeConsole() };
+    for (which, handle) in STANDARD.into_iter().zip(before) {
+        // SAFETY: `handle` is what the process had for `which` before.
+        unsafe { SetStdHandle(which, handle) };
+    }
     ok
 }
 
