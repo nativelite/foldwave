@@ -2716,8 +2716,8 @@ keys:
         }
 
         /// The fold over the pane while its program has yet to speak
-        /// (`splash.rs`), after the pane is drawn: the disc in half blocks,
-        /// a cell two pixels, and its caption under it.
+        /// (`splash.rs`), after the pane is drawn: the picture in half
+        /// blocks, a cell two pixels, with the name and the caption on it.
         fn draw_fold(
             &mut self,
             now: Instant,
@@ -2752,6 +2752,12 @@ keys:
             let half = slot('▀', pen);
             let moment = (t, open, through);
             splash::draw(r.rows, r.cols, moment, &colours, |row, col, up, low| {
+                // What the pane has written stays whole: the picture is
+                // only where the pane is blank.
+                let under = frame.cell(r.top + row, r.left + col);
+                if under.is_some_and(|c| c.glyph != 0 || c.bg != back) {
+                    return;
+                }
                 frame.put(
                     r.top + row,
                     r.left + col,
@@ -2763,30 +2769,46 @@ keys:
                     },
                 );
             });
-            // The caption comes with the disc, not with the tear.
-            let Some((_, _, row)) = splash::place(r.rows, r.cols) else {
+            // The words sit on the picture, each on a cleared cell: the name
+            // until the sheet folds, the caption once the sheet is half out.
+            let Some(place) = splash::place(r.rows, r.cols) else {
                 return;
             };
-            if open < 0.5 || through > 0.0 {
+            if through > 0.0 {
                 return;
             }
-            let program = self.program.first().map(String::as_str).unwrap_or("");
-            let (at, line) = splash::caption(program, waited, start, r.cols);
-            for (i, (ch, tone)) in line.into_iter().enumerate() {
-                let glyph = slot(ch, pen);
-                let fg = match tone {
-                    splash::Tone::Accent => pen.theme.accent,
-                    splash::Tone::Dim => pen.theme.dim,
-                };
-                frame.put(
-                    r.top + row,
-                    r.left + at + i,
-                    CellInstance {
-                        glyph,
-                        fg,
-                        bg: back,
-                        flags: 0,
-                    },
+            let mut write = |row: usize, (at, line): (usize, Vec<(char, splash::Tone)>)| {
+                for (i, (ch, tone)) in line.into_iter().enumerate() {
+                    if at + i >= r.cols {
+                        break;
+                    }
+                    let glyph = slot(ch, pen);
+                    let fg = match tone {
+                        splash::Tone::Accent => pen.theme.accent,
+                        splash::Tone::Dim => pen.theme.dim,
+                        splash::Tone::Plain => pen.palette.fg,
+                        splash::Tone::Wave => pen.palette.indexed[5],
+                    };
+                    frame.put(
+                        r.top + row,
+                        r.left + at + i,
+                        CellInstance {
+                            glyph,
+                            fg,
+                            bg: back,
+                            flags: 0,
+                        },
+                    );
+                }
+            };
+            if let Some(row) = place.word_row {
+                write(row, splash::wordmark(t, r.cols));
+            }
+            if open >= 0.5 {
+                let program = self.program.first().map(String::as_str).unwrap_or("");
+                write(
+                    place.caption_row,
+                    splash::caption(program, waited, start, r.cols),
                 );
             }
         }
