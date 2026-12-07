@@ -2726,7 +2726,7 @@ keys:
             pen: &mut Pen,
         ) {
             let staged = self.fold.as_mut().map(|f| (f.stage(now), f.waited(now)));
-            let Some((splash::Stage::Showing { open, t }, waited)) = staged else {
+            let Some((splash::Stage::Showing { open, t, through }, waited)) = staged else {
                 return;
             };
             if !self.visible() {
@@ -2750,7 +2750,8 @@ keys:
                 )
             };
             let half = slot('▀', pen);
-            splash::draw(r.rows, r.cols, t, open, &colours, |row, col, up, low| {
+            let moment = (t, open, through);
+            splash::draw(r.rows, r.cols, moment, &colours, |row, col, up, low| {
                 frame.put(
                     r.top + row,
                     r.left + col,
@@ -2766,7 +2767,7 @@ keys:
             let Some((_, _, row)) = splash::place(r.rows, r.cols) else {
                 return;
             };
-            if open < 0.5 {
+            if open < 0.5 || through > 0.0 {
                 return;
             }
             let program = self.program.first().map(String::as_str).unwrap_or("");
@@ -5303,10 +5304,10 @@ keys:
                 let since_draw = last_draw.map_or(splash::TICK, |t| t.elapsed());
                 for p in panes.iter_mut() {
                     let Some(fold) = &mut p.fold else { continue };
-                    if p.shared.spoken.load(Ordering::Acquire)
-                        || p.shared.exited.load(Ordering::Acquire)
-                    {
+                    if p.shared.spoken.load(Ordering::Acquire) {
                         fold.close(now);
+                    } else if p.shared.exited.load(Ordering::Acquire) {
+                        fold.give_up(now);
                     }
                     let wait = match fold.stage(now) {
                         splash::Stage::Done => {

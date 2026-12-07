@@ -3,8 +3,12 @@
 //! foldwave's own).
 //!
 //! A point of light tears open into a line, the line tilts open into a disc
-//! seen at an angle, a two-armed wave winding down into a bright core; when
-//! the program prints its first character the disc tilts shut and is gone.
+//! seen at an angle, a two-armed wave winding down into a bright core, and
+//! the pane drifts toward it while it waits. When the program prints its
+//! first character the pane goes through: the disc turns to face the
+//! viewer, rushes out past the edges and is gone. A program given up on
+//! gets no such arrival: the disc tilts shut.
+//!
 //! It is drawn in the grid like everything else here: each cell is an upper
 //! half block, so a cell is two pixels, one above the other, each its own
 //! colour, and the pane is a small picture `cols` wide and `2 * rows` high.
@@ -22,10 +26,12 @@ pub const GRACE: Duration = Duration::from_millis(120);
 pub const OPEN: Duration = Duration::from_millis(450);
 /// The least the open disc is held before it closes.
 pub const HOLD: Duration = Duration::from_millis(300);
-/// The open disc to nothing.
+/// Through the disc, once the program has spoken.
+pub const THROUGH: Duration = Duration::from_millis(420);
+/// The open disc tilting shut, for a program given up on.
 pub const CLOSE: Duration = Duration::from_millis(260);
 /// A program that never speaks is not waited for past this.
-pub const LIMIT: Duration = Duration::from_secs(12);
+pub const LIMIT: Duration = Duration::from_secs(30);
 /// Between frames while it shows: thirty a second.
 pub const TICK: Duration = Duration::from_millis(33);
 
@@ -94,8 +100,9 @@ pub struct Fold {
     since: Instant,
     /// How long the program is given before the fold shows.
     grace: Duration,
-    /// When the program spoke (or was given up on).
+    /// When the program spoke, or was given up on (`gave_up`).
     spoke: Option<Instant>,
+    gave_up: bool,
 }
 
 /// Where a fold is at some moment.
@@ -103,8 +110,9 @@ pub struct Fold {
 pub enum Stage {
     /// Not shown yet: the program may still be quick.
     Waiting,
-    /// Shown, this open (0 a point, 1 the whole disc), `t` seconds in.
-    Showing { open: f32, t: f32 },
+    /// Shown `t` seconds: this open (0 a point, 1 the whole disc) and this
+    /// far through it (0 before it, 1 past it).
+    Showing { open: f32, t: f32, through: f32 },
     /// Over: nothing more to draw.
     Done,
 }
@@ -116,6 +124,7 @@ impl Fold {
             since: now,
             grace: GRACE,
             spoke: None,
+            gave_up: false,
         }
     }
 
@@ -136,15 +145,24 @@ impl Fold {
             .saturating_duration_since(self.since)
     }
 
-    /// The program spoke: the fold closes once it has played through.
-    /// Asked again, nothing changes.
+    /// The program spoke: the pane goes through once the fold has opened
+    /// and held. Asked again, nothing changes.
     pub fn close(&mut self, now: Instant) {
         self.spoke.get_or_insert(now);
     }
 
+    /// The program is not waited for any longer (it ended, or never
+    /// spoke): the disc tilts shut. Nothing changes if it spoke.
+    pub fn give_up(&mut self, now: Instant) {
+        if self.spoke.is_none() {
+            self.spoke = Some(now);
+            self.gave_up = true;
+        }
+    }
+
     pub fn stage(&mut self, now: Instant) -> Stage {
-        if self.spoke.is_none() && now.saturating_duration_since(self.born) >= LIMIT {
-            self.spoke = Some(self.born + LIMIT);
+        if now.saturating_duration_since(self.born) >= LIMIT {
+            self.give_up(self.born + LIMIT);
         }
         let shown_from = self.born + self.grace;
         match self.spoke {
@@ -154,21 +172,34 @@ impl Fold {
         }
         let shown = now.saturating_duration_since(shown_from);
         let t = shown.as_secs_f32();
-        let opening = (t / OPEN.as_secs_f32()).min(1.0);
-        let Some(spoke) = self.spoke else {
-            return Stage::Showing { open: opening, t };
+        let open = (t / OPEN.as_secs_f32()).min(1.0);
+        let waiting = Stage::Showing {
+            open,
+            t,
+            through: 0.0,
         };
-        let closes = spoke.max(shown_from + OPEN + HOLD);
-        if now < closes {
-            return Stage::Showing { open: opening, t };
+        let Some(spoke) = self.spoke else {
+            return waiting;
+        };
+        let ends = spoke.max(shown_from + OPEN + HOLD);
+        if now < ends {
+            return waiting;
         }
-        let gone = now.saturating_duration_since(closes).as_secs_f32() / CLOSE.as_secs_f32();
+        let over = if self.gave_up { CLOSE } else { THROUGH };
+        let gone = now.saturating_duration_since(ends).as_secs_f32() / over.as_secs_f32();
         if gone >= 1.0 {
             Stage::Done
-        } else {
+        } else if self.gave_up {
             Stage::Showing {
                 open: 1.0 - gone,
                 t,
+                through: 0.0,
+            }
+        } else {
+            Stage::Showing {
+                open: 1.0,
+                t,
+                through: gone,
             }
         }
     }
@@ -209,57 +240,102 @@ fn ease(x: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-/// The disc's half width and greatest half height in pixels, for a picture
-/// `cols` wide and `disc_rows` cells high.
+/// The disc's half width and greatest half height in pixels at rest, for
+/// a picture `cols` wide whose disc has `disc_rows` cells.
 fn radii(cols: usize, disc_rows: usize) -> (f32, f32) {
     let a = (cols as f32 / 2.0 - 2.0).min(44.0);
     let b = (a * 0.42).min(disc_rows as f32 - 1.0);
     (a, b)
 }
 
-/// The colour of the pixel `(x, y)` from the disc's centre, `t` seconds in
-/// and `open` open; `None` where the pane shows through.
-fn pixel(x: f32, y: f32, t: f32, open: f32, radii: (f32, f32), c: &Colours) -> Option<u32> {
-    use std::f32::consts::TAU;
-    let (back, wave, core_c) = (channels(c.back), channels(c.wave), channels(c.core));
-    // First the tear grows from a point, then the disc tilts open: a disc
-    // seen edge on is a line.
-    let grow = ease(open / 0.3);
-    // Open, it rocks a little, as a thing with depth does.
-    let tilt = ease((open - 0.3) / 0.7) * (0.9 + 0.1 * (t * 1.1).sin());
-    let a = (radii.0 * grow).max(1.0);
-    let b = (radii.1 * tilt).max(0.55);
-    let (u, v) = (x / a, y / b);
-    // The well: the middle of the disc sinks away from the viewer, so what
-    // shows at a pixel near the core lies a little further up the disc.
-    let flat = u.hypot(v);
-    let v = v + 0.55 * tilt / (1.0 + 6.0 * flat) * (1.0 - flat.min(1.0));
-    let r = u.hypot(v);
-    // The flare: the tear stays, a streak of light through the core.
-    let flare = (-y.abs() / 0.8).exp() * (-(x.abs() / (a * 0.85)).powi(2)).exp() * 0.8;
-    if r >= 1.0 {
-        if flare < 0.04 {
-            return None;
-        }
-        return Some(pack(mix(back, mix(wave, core_c, 0.5), flare)));
-    }
-    // Two arms winding inward, faster the nearer the core.
-    let phase = 1.25 / (r + 0.16) + v.atan2(u) / TAU * 2.0 - t * 1.3;
-    let arms = (0.5 + 0.5 * (TAU * phase).sin()).powi(2) * (r / 0.25).min(1.0);
-    let reach = 0.3 + 0.7 * (1.0 - r).powf(0.7);
-    // The half of the disc nearer the viewer is the brighter.
-    let near = 0.6 + 0.4 * v.clamp(-1.0, 1.0);
-    let core = (-(r / 0.18).powi(2)).exp();
-    let rim = (-((1.0 - r) / 0.06).powi(2)).exp() * 0.5 * near;
-    let edge = ((1.0 - r) / 0.08).min(1.0);
-    let alpha = (arms * reach * near * 1.25 + rim) * edge + core * 1.3 + flare;
-    let colour = mix(wave, core_c, 1.15 - r * 1.5);
-    let colour = mix(colour, [255.0; 3], core * 0.95 + flare * 0.5);
-    Some(pack(mix(back, colour, alpha)))
+/// How the disc stands at one moment: worked out once a frame.
+struct View {
+    t: f32,
+    /// Half width and half height on screen, in pixels.
+    a: f32,
+    b: f32,
+    /// How far the middle sinks away from the viewer.
+    sink: f32,
+    /// The tear's own light, gone once the disc is open.
+    flare: f32,
+    /// 0 seen at an angle, 1 facing the viewer.
+    face: f32,
+    through: f32,
+    /// What is left of it past the middle of the way through.
+    fade: f32,
 }
 
-/// Where the picture and its caption sit in a pane of `rows x cols`: the
-/// disc's first row and how many rows it has, and the caption's row.
+impl View {
+    fn new(t: f32, open: f32, through: f32, radii: (f32, f32)) -> View {
+        // First the tear grows from a point, then the disc tilts open: a
+        // disc seen edge on is a line. Open, it rocks a little, as a thing
+        // with depth does.
+        let grow = ease(open / 0.3);
+        let tilt = ease((open - 0.3) / 0.7);
+        let rock = 0.9 + 0.1 * (t * 1.1).sin();
+        // The pane drifts toward it while it waits, and then goes through:
+        // the disc turns to face the viewer and rushes out past the edges.
+        let near = 1.0 - 0.18 * (-t / 2.5).exp();
+        let zoom = near * (1.0 + 9.0 * through.powi(3));
+        let face = ease(through);
+        let a = (radii.0 * grow * zoom).max(1.0);
+        let b = ((radii.1 * tilt * rock * (1.0 - face) + radii.0 * face) * zoom).max(0.55);
+        View {
+            t,
+            a,
+            b,
+            sink: 0.55 * tilt * (1.0 - face),
+            flare: 0.8 * (1.0 - tilt),
+            face,
+            through,
+            fade: 1.0 - ease((through - 0.45) / 0.55),
+        }
+    }
+
+    /// The colour of the pixel `(x, y)` from the disc's centre; `None`
+    /// where the pane shows through.
+    fn pixel(&self, x: f32, y: f32, c: &Colours) -> Option<u32> {
+        use std::f32::consts::TAU;
+        let (back, wave, core_c) = (channels(c.back), channels(c.wave), channels(c.core));
+        let (u, v) = (x / self.a, y / self.b);
+        // The well: the middle of the disc sinks away from the viewer, so
+        // what shows at a pixel near the core lies a little further up it.
+        let flat = u.hypot(v);
+        let v = v + self.sink / (1.0 + 6.0 * flat) * (1.0 - flat.min(1.0));
+        let r = u.hypot(v);
+        let flare = if self.flare > 0.0 {
+            (-y.abs() / 0.8).exp() * (-(x.abs() / (self.a * 0.85)).powi(2)).exp() * self.flare
+        } else {
+            0.0
+        };
+        if r >= 1.0 {
+            if flare < 0.04 {
+                return None;
+            }
+            return Some(pack(mix(back, mix(wave, core_c, 0.5), flare)));
+        }
+        // Two arms winding inward, faster the nearer the core.
+        let phase = 1.25 / (r + 0.16) + v.atan2(u) / TAU * 2.0 - self.t * 1.3 - self.through * 2.5;
+        let arms = (0.5 + 0.5 * (TAU * phase).sin()).powi(2) * (r / 0.25).min(1.0);
+        let reach = 0.3 + 0.7 * (1.0 - r).powf(0.7);
+        // Seen at an angle, the half nearer the viewer is the brighter.
+        let near = (0.6 + 0.4 * v.clamp(-1.0, 1.0)) * (1.0 - self.face) + self.face;
+        let core = (-(r / 0.18).powi(2)).exp();
+        let rim = (-((1.0 - r) / 0.06).powi(2)).exp() * 0.5 * near;
+        let edge = ((1.0 - r) / 0.08).min(1.0);
+        let alpha =
+            ((arms * reach * near * 1.25 + rim) * edge + core * 1.3 + flare).min(1.0) * self.fade;
+        if alpha < 0.02 {
+            return None;
+        }
+        let colour = mix(wave, core_c, 1.15 - r * 1.5);
+        let colour = mix(colour, [255.0; 3], core * 0.95 * (1.0 - 0.5 * self.through));
+        Some(pack(mix(back, colour, alpha)))
+    }
+}
+
+/// Where the disc at rest and its caption sit in a pane of `rows x cols`:
+/// the disc's first row and how many rows it has, and the caption's row.
 /// `None` in a pane too small for it.
 pub fn place(rows: usize, cols: usize) -> Option<(usize, usize, usize)> {
     if rows < MIN_ROWS || cols < MIN_COLS {
@@ -270,32 +346,37 @@ pub fn place(rows: usize, cols: usize) -> Option<(usize, usize, usize)> {
     Some((top, disc, top + disc))
 }
 
-/// Draw the disc into a pane of `rows x cols`: `put(row, col, upper,
-/// lower)` for each cell it covers, the colours of its two pixels (`None`
-/// where the pane shows through, in at most one of the two).
+/// Draw the fold into a pane of `rows x cols`, `t` seconds shown, `open`
+/// open and `through` it: `put(row, col, upper, lower)` for each cell it
+/// covers, the colours of its two pixels (`None` where the pane shows
+/// through, in at most one of the two). Going through, it covers the pane.
 pub fn draw(
     rows: usize,
     cols: usize,
-    t: f32,
-    open: f32,
+    (t, open, through): (f32, f32, f32),
     colours: &Colours,
     mut put: impl FnMut(usize, usize, Option<u32>, Option<u32>),
 ) {
     let Some((top, disc, _)) = place(rows, cols) else {
         return;
     };
-    let radii = radii(cols, disc);
-    let (cx, cy) = (cols as f32 / 2.0, disc as f32);
-    for row in 0..disc {
-        for col in 0..cols {
+    let view = View::new(t, open, through, radii(cols, disc));
+    // The disc's centre, in pixels from the pane's top left.
+    let (cx, cy) = (cols as f32 / 2.0, (top * 2 + disc) as f32);
+    // Only the rows and columns it can reach.
+    let reach_y = view.b + 3.0;
+    let reach_x = view.a * if view.flare > 0.0 { 2.0 } else { 1.0 } + 1.0;
+    let first = ((cy - reach_y) / 2.0).floor().max(0.0) as usize;
+    let last = (((cy + reach_y) / 2.0).ceil() as usize).min(rows);
+    let left = (cx - reach_x).floor().max(0.0) as usize;
+    let right = ((cx + reach_x).ceil() as usize).min(cols);
+    for row in first..last {
+        for col in left..right {
             let x = col as f32 + 0.5 - cx;
-            let at = |half: usize| {
-                let y = (row * 2 + half) as f32 + 0.5 - cy;
-                pixel(x, y, t, open, radii, colours)
-            };
+            let at = |half: usize| view.pixel(x, (row * 2 + half) as f32 + 0.5 - cy, colours);
             let (upper, lower) = (at(0), at(1));
             if upper.is_some() || lower.is_some() {
-                put(top + row, col, upper, lower);
+                put(row, col, upper, lower);
             }
         }
     }
@@ -388,8 +469,9 @@ mod tests {
     fn a_fold_plays_through_once_shown_and_a_quick_program_never_shows_it() {
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let open = |f: &mut Fold, ms| match f.stage(at(ms)) {
-            Stage::Showing { open, .. } => open,
+        // How open and how far through, while it shows.
+        let seen = |f: &mut Fold, ms| match f.stage(at(ms)) {
+            Stage::Showing { open, through, .. } => (open, through),
             other => panic!("at {ms} ms: {other:?}"),
         };
         // A later pane whose program speaks within the grace: never shown.
@@ -399,49 +481,57 @@ mod tests {
         assert_eq!(quick.stage(at(81)), Stage::Done);
         assert_eq!(quick.stage(at(500)), Stage::Done);
         // One that speaks just after the fold showed: it still opens whole,
-        // holds, and only then closes.
+        // holds, and only then is gone through.
         let mut soon = Fold::new(t0);
-        assert!(open(&mut soon, 150) < 0.1);
+        assert!(seen(&mut soon, 150).0 < 0.1);
         soon.close(at(160));
         soon.close(at(300)); // asked twice: the first stands
-        assert_eq!(open(&mut soon, 120 + 450), 1.0);
-        assert_eq!(open(&mut soon, 120 + 450 + 299), 1.0);
-        let half = open(&mut soon, 120 + 450 + 300 + 130);
-        assert!(half > 0.4 && half < 0.6, "{half}");
-        assert_eq!(soon.stage(at(120 + 450 + 300 + 261)), Stage::Done);
+        soon.give_up(at(310)); // and it spoke: not given up on
+        assert_eq!(seen(&mut soon, 120 + 450), (1.0, 0.0));
+        assert_eq!(seen(&mut soon, 120 + 450 + 299), (1.0, 0.0));
+        let (open, half) = seen(&mut soon, 120 + 450 + 300 + 210);
+        assert!(open == 1.0 && half > 0.4 && half < 0.6, "{half}");
+        assert_eq!(soon.stage(at(120 + 450 + 300 + 421)), Stage::Done);
         assert_eq!(soon.waited(at(5000)), Duration::from_millis(160));
-        // A slow one closes when its program speaks.
+        // A slow one goes through when its program speaks.
         let mut slow = Fold::new(t0);
-        assert_eq!(open(&mut slow, 1999), 1.0);
+        assert_eq!(seen(&mut slow, 1999), (1.0, 0.0));
         slow.close(at(2000));
-        assert!(open(&mut slow, 2130) < 0.6);
-        assert_eq!(slow.stage(at(2261)), Stage::Done);
+        assert!(seen(&mut slow, 2130).1 > 0.2);
+        assert_eq!(slow.stage(at(2421)), Stage::Done);
         // The window's first panes: at once, counted from fwterm's start,
         // whole even for a program that spoke before the first frame.
         let mut first = Fold::new(at(200)).at_launch(t0);
         first.close(at(210));
-        assert!(open(&mut first, 201) < 0.1);
-        assert_eq!(open(&mut first, 200 + 450 + 200), 1.0);
-        assert_eq!(first.stage(at(200 + 450 + 300 + 261)), Stage::Done);
+        assert!(seen(&mut first, 201).0 < 0.1);
+        assert_eq!(seen(&mut first, 200 + 450 + 200), (1.0, 0.0));
+        assert_eq!(first.stage(at(200 + 450 + 300 + 421)), Stage::Done);
         assert_eq!(first.waited(at(900)), Duration::from_millis(210));
-        // One that never speaks is let go.
+        // One that never speaks is let go: no arrival, the disc tilts shut.
         let mut silent = Fold::new(t0);
-        assert_eq!(open(&mut silent, 11_000), 1.0);
-        assert!(open(&mut silent, 12_100) < 1.0);
-        assert_eq!(silent.stage(at(12_400)), Stage::Done);
+        assert_eq!(seen(&mut silent, 29_000), (1.0, 0.0));
+        let (open, through) = seen(&mut silent, 30_100);
+        assert!(open < 1.0 && through == 0.0);
+        assert_eq!(silent.stage(at(30_400)), Stage::Done);
+        // So is one that ended without a word.
+        let mut ended = Fold::new(t0);
+        ended.give_up(at(1000));
+        assert!(seen(&mut ended, 1100).0 < 1.0);
+        assert_eq!(ended.stage(at(1261)), Stage::Done);
     }
 
     #[test]
-    fn the_disc_is_a_point_then_a_line_then_fills_its_place() {
+    fn the_disc_is_a_point_then_a_line_then_fills_its_place_and_is_gone_through() {
         let colours = Colours {
             back: 0x060b12,
             wave: 0xb9a6ff,
             core: 0x5ef2ff,
         };
-        let cells = |open: f32| {
+        let cells = |t: f32, open: f32, through: f32| {
             let mut seen: Vec<(usize, usize)> = Vec::new();
-            draw(20, 80, 0.5, open, &colours, |r, c, up, low| {
+            draw(20, 80, (t, open, through), &colours, |r, c, up, low| {
                 assert!(up.is_some() || low.is_some());
+                assert!(r < 20 && c < 80, "inside the pane");
                 seen.push((r, c));
             });
             seen
@@ -454,28 +544,31 @@ mod tests {
             rows.dedup();
             rows
         };
-        let point = cells(0.02);
-        let line = cells(0.3);
-        let full = cells(1.0);
+        let point = cells(0.01, 0.02, 0.0);
+        let line = cells(0.13, 0.3, 0.0);
+        let full = cells(0.5, 1.0, 0.0);
         assert!(point.len() < line.len() && line.len() < full.len());
         assert!(
             rows_of(&line).len() <= 3,
             "edge on, the disc is a line and its glow"
         );
         assert!(rows_of(&full).len() >= 9);
-        // Always inside its place, and the same on both sides of the middle
-        // in extent.
-        for &(r, c) in &full {
-            assert!(r >= top && r < top + disc && c < 80);
+        // At rest it stays inside its place, the same on both sides of the
+        // middle in extent, and the line it opened from is gone.
+        for &(r, _) in &full {
+            assert!(r >= top && r < top + disc);
         }
         let (left, right) = (
             full.iter().map(|c| c.1).min().unwrap(),
             full.iter().map(|c| c.1).max().unwrap(),
         );
         assert_eq!(left, 79 - right);
+        assert!(left > 0, "nothing reaches the pane's edge: {left}");
+        // It grows as the pane drifts toward it.
+        assert!(cells(8.0, 1.0, 0.0).len() > full.len());
         // The core is the brightest thing in it.
         let (mut best, mut at) = (0, (0, 0));
-        draw(20, 80, 0.5, 1.0, &colours, |r, c, up, low| {
+        draw(20, 80, (0.5, 1.0, 0.0), &colours, |r, c, up, low| {
             for px in [up, low].into_iter().flatten() {
                 let light = (px >> 16 & 0xff) + (px >> 8 & 0xff) + (px & 0xff);
                 if light > best {
@@ -488,9 +581,16 @@ mod tests {
             at.0.abs_diff(top + disc / 2) <= 1 && at.1.abs_diff(40) <= 3,
             "{at:?}"
         );
+        // Going through, it rushes out over the whole pane, then is gone.
+        let entering = cells(3.0, 1.0, 0.5);
+        assert!(rows_of(&entering).len() == 20, "every row");
+        assert!(entering.len() > 2 * full.len());
+        assert!(cells(3.0, 1.0, 0.999).is_empty());
         // Too small a pane: nothing.
         assert!(place(4, 80).is_none() && place(20, 23).is_none());
-        draw(4, 80, 0.5, 1.0, &colours, |_, _, _, _| panic!("drawn"));
+        draw(4, 80, (0.5, 1.0, 0.0), &colours, |_, _, _, _| {
+            panic!("drawn")
+        });
     }
 
     #[test]
