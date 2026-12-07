@@ -2015,8 +2015,11 @@ planned.
    of fwterm itself, refreshed when fwterm changes; a pane host gets the token
    and the shim path on its command line. Started under the name `tmux` (or as
    `fwterm --tmux-shim …`), fwterm parses and answers with
-   `nativelite-tmuxproto` 0.3 and a `Broker` of one JSON line each way to the
-   window: `list` (every pane with its parent, role and title; the crate
+   `nativelite-tmuxproto` 0.3 (0.4 since 2026-12-06, built against unchanged;
+   **not built:** its `respawn-pane` and placeholder split, which Claude Code
+   2.1.325 and later use to start a teammate, so fwterm still refuses the
+   respawn and a team from those versions does not start in its panes) and a
+   `Broker` of one JSON line each way to the window: `list` (every pane with its parent, role and title; the crate
    narrows it to the caller and its children), `spawn` (a split of the pane
    `-t %N` names if the caller may see it, else of the caller; across or
    down by the pane's aspect; the target keeps `1 - l` of the room for `-l
