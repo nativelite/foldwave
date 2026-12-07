@@ -24,6 +24,10 @@ const UPDATE_EVERY: Duration = Duration::from_millis(4);
 /// Run the pane host; returns the program's exit code.
 pub fn run(args: &Args) -> io::Result<i32> {
     choose_console_host(args)?;
+    // What a program asking for the theme's colours is told (OSC 10/11).
+    if let Some((fg, bg)) = args.host_colors {
+        probes::set_colors(fg, bg);
+    }
     let (rows, cols) = (args.host_size.0 as usize, args.host_size.1 as usize);
     let shared = Arc::new(Shared {
         term: Mutex::new(Emu::Local({
@@ -167,6 +171,7 @@ pub fn run(args: &Args) -> io::Result<i32> {
                         }
                     }
                     Ok(ToHost::Shed(_)) => {}
+                    Ok(ToHost::Colors { fg, bg }) => probes::set_colors(fg, bg),
                     Ok(ToHost::Signature {
                         generation,
                         block,

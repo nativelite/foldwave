@@ -71,6 +71,11 @@ pub enum ToHost {
     },
     /// Hidden: stop parsing, only log; or catch up and parse again.
     Shed(bool),
+    /// The theme changed: the colours OSC 10/11/12 report (`0xRRGGBB`).
+    Colors {
+        fg: u32,
+        bg: u32,
+    },
     /// Send lines `first..first + count` (numbered as the mirror counts:
     /// lines scrolled off, then screen rows).
     History {
@@ -367,6 +372,7 @@ const T_RESIZE: u8 = 12;
 const T_SHED: u8 = 13;
 const T_ASK: u8 = 14;
 const T_SIG: u8 = 15;
+const T_COLORS: u8 = 16;
 
 /// Largest message body accepted: a bound on what a damaged stream can make
 /// the reader allocate.
@@ -789,6 +795,11 @@ impl ToHost {
                 (T_RESIZE, b)
             }
             ToHost::Shed(on) => (T_SHED, vec![*on as u8]),
+            ToHost::Colors { fg, bg } => {
+                let mut b = fg.to_le_bytes().to_vec();
+                b.extend_from_slice(&bg.to_le_bytes());
+                (T_COLORS, b)
+            }
             ToHost::History { first, count } => {
                 let mut b = first.to_le_bytes().to_vec();
                 b.extend_from_slice(&count.to_le_bytes());
@@ -818,6 +829,10 @@ impl ToHost {
                 cols: b.u16()?,
             },
             T_SHED => ToHost::Shed(b.u8()? != 0),
+            T_COLORS => ToHost::Colors {
+                fg: b.u32()?,
+                bg: b.u32()?,
+            },
             T_ASK => ToHost::History {
                 first: b.u64()?,
                 count: b.u32()?,
@@ -1057,6 +1072,10 @@ mod tests {
                 cols: 120,
             },
             ToHost::Shed(true),
+            ToHost::Colors {
+                fg: 0xE0E6ED,
+                bg: 0x0A0C10,
+            },
             ToHost::History {
                 first: 12,
                 count: 40,

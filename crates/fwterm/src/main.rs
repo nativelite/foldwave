@@ -78,9 +78,13 @@ mod logstore;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod mouse;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod probes;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod ribbon;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod select;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod seq;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod settings_ui;
 mod splash;
@@ -139,6 +143,7 @@ mod app {
     use crate::logstore;
     use crate::mouse;
     use crate::plat::{display_refresh_hz, CpuPresenter, Cursor, Event, Waker, Window};
+    use crate::probes;
     use crate::ribbon;
     use crate::select::{self, Point, Selection};
     use crate::settings_ui;
@@ -357,6 +362,8 @@ keys:
         /// The window's process id, for `FOLDWAVE_WINDOW` in the pane's
         /// environment (§8.7c); 0 means this process is the window.
         host_window: u32,
+        /// A pane host: the theme's text and background (`--host-colors`).
+        host_colors: Option<(u32, u32)>,
         /// The pane's token for the teams channel and the tmux shim to lead
         /// its PATH with (§8.7c, slice 4), handed to a pane host by the window.
         host_token: String,
@@ -411,6 +418,7 @@ keys:
             host_gen: 256 << 20,
             host_id: 0,
             host_window: 0,
+            host_colors: None,
             host_token: String::new(),
             host_shim: None,
             tmux_shim: None,
@@ -570,6 +578,13 @@ keys:
                 "--host-window" => {
                     let v = value(&mut i, "--host-window")?;
                     a.host_window = v.parse().map_err(|_| format!("bad --host-window {v:?}"))?;
+                }
+                "--host-colors" => {
+                    let v = value(&mut i, "--host-colors")?;
+                    a.host_colors = Some(
+                        crate::probes::parse_colors_arg(&v)
+                            .ok_or(format!("bad --host-colors {v:?}"))?,
+                    );
                 }
                 "--host-token" => a.host_token = value(&mut i, "--host-token")?,
                 "--host-shim" => a.host_shim = Some(value(&mut i, "--host-shim")?),
@@ -839,6 +854,13 @@ keys:
                     let _ = wire::ToHost::Resize { rows, cols }.write(s);
                 }
                 _ => {}
+            }
+        }
+
+        /// Tell a pane host the theme's colours (OSC 10/11/12's answers).
+        fn colors(&mut self, fg: u32, bg: u32) {
+            if let Session::Host { stdin: Some(s), .. } = self {
+                let _ = wire::ToHost::Colors { fg, bg }.write(s);
             }
         }
 
@@ -3642,7 +3664,7 @@ keys:
             let mut watcher = fwbench::terminal::Watcher::new();
             let mut scanner = ansi::MarkScanner::new();
             let mut alt_scanner = altscreen::Scanner::default();
-            let mut key_scanner = keymode::Scanner::default();
+            let mut answers = probes::Scanner::default();
             let mut speech = Some(splash::Scan::default());
             let mut found = Vec::new();
             loop {
@@ -3655,18 +3677,19 @@ keys:
                     speech = None;
                     shared.spoken.store(true, Ordering::Release);
                 }
-                // The keyboard modes the program asks for, read whether or
-                // not the pane is parsing (design §8.7d, W1).
-                let key_replies = key_scanner.feed(&buf[..n]);
-                let mode = key_scanner.mode().packed();
+                // What the program asks of the terminal (its keyboard modes,
+                // feature probes), read whether or not the pane is parsing
+                // (design §8.7d, W1 and W2).
+                let replies = answers.feed(&buf[..n]);
+                let mode = answers.key_mode().packed();
                 if shared.keymode.swap(mode, Ordering::AcqRel) != mode {
                     shared.pending.store(true, Ordering::Release);
                 }
                 if let Some(session) = session.as_ref().and_then(Weak::upgrade) {
-                    // Before the Watcher's: a kitty query is answered
-                    // before the DA1 that programs send after it.
-                    if !key_replies.is_empty() {
-                        let _ = session.lock().unwrap().write(&key_replies);
+                    // Before the Watcher's: a probe is answered before the
+                    // DA1 that programs send after it.
+                    if !replies.is_empty() {
+                        let _ = session.lock().unwrap().write(&replies);
                     }
                     for reply in watcher.replies(&buf[..n]) {
                         // Where the cursor really is (the banner moved it),
@@ -4124,7 +4147,8 @@ keys:
             .args(["--history", &args.history.to_string()])
             .args(["--host-id", &id.to_string()])
             .args(["--host-gen", &gen.to_string()])
-            .args(["--host-window", &std::process::id().to_string()]);
+            .args(["--host-window", &std::process::id().to_string()])
+            .args(["--host-colors", &probes::colors_arg()]);
         if args.pipe {
             cmd.arg("--pipe");
         }
@@ -5157,6 +5181,19 @@ keys:
             },
             claude_teams: std::sync::OnceLock::new(),
         };
+        // The theme's colours, for a program that asks for them (OSC 10/11,
+        // design §8.7d W2), set before any pane starts: the look itself is
+        // settled further on, the same way.
+        {
+            let conf = settings().1;
+            let name = args.theme.clone().or(conf.theme.clone());
+            let mut t = name
+                .as_deref()
+                .and_then(Theme::named)
+                .unwrap_or_else(Theme::mirai);
+            t.apply(&conf.colors);
+            probes::set_colors(t.palette.fg, t.palette.bg);
+        }
         let ids: Vec<PaneId> = (0..args.panes).collect();
         let mut layout = Layout::grid(&ids);
         let mut placement = place_panes(
@@ -5785,6 +5822,10 @@ keys:
                                 theme_name = conf.theme.clone().unwrap_or_default();
                                 theme.apply(&conf.colors);
                                 palette = theme.palette.clone();
+                                probes::set_colors(palette.fg, palette.bg);
+                                for p in &panes {
+                                    p.session.lock().unwrap().colors(palette.fg, palette.bg);
+                                }
                                 match theme.title_bar {
                                     Some(bar) => {
                                         surface.window().set_frame_colors(

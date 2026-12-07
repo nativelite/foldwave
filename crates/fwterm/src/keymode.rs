@@ -14,8 +14,10 @@
 //! The scan runs on the pane's reader over every byte, whether or not the
 //! emulator is parsing (a hidden pane is shed, design §8.8), so a program
 //! behind a hidden pane gets its query answered and its keys encoded as
-//! it asked. Like `altscreen::Scanner` it carries a sequence cut between
-//! two reads into the next.
+//! it asked. The reader's `seq::Tokenizer` finds the sequences, a cut one
+//! included, and `probes::Scanner` hands them here.
+
+use crate::seq::{self, Seq};
 
 /// Kitty flag 1: disambiguate escape codes.
 pub const DISAMBIGUATE: u8 = 1;
@@ -24,8 +26,6 @@ pub const SUPPORTED: u8 = DISAMBIGUATE;
 /// Most entries a stack keeps; a push beyond drops the oldest (as the
 /// protocol allows, to bound a program that pushes without popping).
 const STACK_MAX: usize = 16;
-/// Longest sequence carried to the next read.
-const CARRY_MAX: usize = 64;
 
 /// The modes keys are encoded by.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -51,17 +51,17 @@ impl Mode {
     }
 }
 
-/// Follows the keyboard modes through a pane's output.
+/// The keyboard modes, followed through a pane's output (`seq::Tokenizer`
+/// hands it each sequence).
 #[derive(Debug, Default)]
-pub struct Scanner {
-    carry: Vec<u8>,
+pub struct Modes {
     main: Vec<u8>,
     alt: Vec<u8>,
     in_alt: bool,
     app_cursor: bool,
 }
 
-impl Scanner {
+impl Modes {
     /// The modes now.
     pub fn mode(&self) -> Mode {
         Mode {
@@ -83,82 +83,34 @@ impl Scanner {
         s.last().copied().unwrap_or(0)
     }
 
-    /// Reads `chunk`; returns the replies owed to the program, in order.
-    pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
-        let mut b = std::mem::take(&mut self.carry);
-        b.extend_from_slice(chunk);
-        let mut replies = Vec::new();
-        let n = b.len();
-        let mut i = 0;
-        while i < n {
-            if b[i] != 0x1B {
-                i += 1;
-                continue;
+    /// Reads one sequence; a reply owed to the program goes to `replies`.
+    pub fn on(&mut self, s: &Seq, replies: &mut Vec<u8>) {
+        let (private, params, inter, fin) = match *s {
+            Seq::Ris => {
+                *self = Modes::default();
+                return;
             }
-            if i + 1 == n {
-                self.carry = b[i..].to_vec();
-                break;
+            Seq::Csi {
+                private,
+                params,
+                inter,
+                fin,
+            } => (private, params, inter, fin),
+            Seq::Osc { .. } => return,
+        };
+        // Only the sequences below are read: nothing else is parsed, so a
+        // flood of SGR costs a match and no more.
+        let first = |default: u16| {
+            if params.is_empty() {
+                default
+            } else {
+                seq::params(params).next().unwrap_or(0)
             }
-            match b[i + 1] {
-                // RIS, a full reset.
-                b'c' => {
-                    *self = Scanner::default();
-                    i += 2;
-                }
-                b'[' => {
-                    let mut j = i + 2;
-                    let private = (j < n && matches!(b[j], b'?' | b'>' | b'<' | b'=')).then(|| {
-                        j += 1;
-                        b[j - 1]
-                    });
-                    let ps = j;
-                    while j < n && (b[j].is_ascii_digit() || b[j] == b';' || b[j] == b':') {
-                        j += 1;
-                    }
-                    let pe = j;
-                    while j < n && (0x20..=0x2F).contains(&b[j]) {
-                        j += 1;
-                    }
-                    if j == n {
-                        if n - i <= CARRY_MAX {
-                            self.carry = b[i..].to_vec();
-                        }
-                        break;
-                    }
-                    let params: Vec<u16> = b[ps..pe]
-                        .split(|&c| c == b';')
-                        .map(|p| {
-                            p.iter()
-                                .take_while(|c| c.is_ascii_digit())
-                                .fold(0u16, |a, &c| {
-                                    a.saturating_mul(10).saturating_add((c - b'0') as u16)
-                                })
-                        })
-                        .collect();
-                    let empty = pe == ps;
-                    self.csi(private, &params, empty, &b[pe..j], b[j], &mut replies);
-                    i = j + 1;
-                }
-                _ => i += 1,
-            }
-        }
-        replies
-    }
-
-    fn csi(
-        &mut self,
-        private: Option<u8>,
-        params: &[u16],
-        empty: bool,
-        inter: &[u8],
-        fin: u8,
-        replies: &mut Vec<u8>,
-    ) {
-        let first = |default: u16| if empty { default } else { params[0] };
+        };
         match (private, inter, fin) {
             (Some(b'?'), b"", b'h' | b'l') => {
                 let set = fin == b'h';
-                for &p in params {
+                for p in seq::params(params) {
                     match p {
                         1 => self.app_cursor = set,
                         47 | 1047 | 1049 => self.switch(set),
@@ -185,7 +137,7 @@ impl Scanner {
             }
             (Some(b'='), b"", b'u') => {
                 let f = first(0) as u8 & SUPPORTED;
-                let how = params.get(1).copied().filter(|&m| m != 0).unwrap_or(1);
+                let how = seq::params(params).nth(1).filter(|&m| m != 0).unwrap_or(1);
                 let now = self.flags();
                 let new = match how {
                     2 => now | f,
@@ -217,6 +169,25 @@ impl Scanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bytes in, replies out, as the reader drives it.
+    #[derive(Default)]
+    struct Scanner {
+        tok: seq::Tokenizer,
+        modes: Modes,
+    }
+
+    impl Scanner {
+        fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
+            let mut r = Vec::new();
+            let modes = &mut self.modes;
+            self.tok.feed(chunk, |s| modes.on(&s, &mut r));
+            r
+        }
+        fn mode(&self) -> Mode {
+            self.modes.mode()
+        }
+    }
 
     fn fed(bytes: &[u8]) -> (Scanner, Vec<u8>) {
         let mut s = Scanner::default();
@@ -301,7 +272,7 @@ mod tests {
         for _ in 0..100 {
             s.feed(b"\x1b[>1u");
         }
-        assert_eq!(s.main.len(), STACK_MAX);
+        assert_eq!(s.modes.main.len(), STACK_MAX);
     }
 
     #[test]

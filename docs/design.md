@@ -2233,8 +2233,8 @@ and each is checked in a window before it is called done.
 | # | Slice | Touches | Done when |
 | --- | --- | --- | --- |
 | W1 | **Keys an agent CLI can read.** Modified arrows, Home/End/PgUp/PgDn and F1-F12 in xterm's form (`CSI 1;<mod>A`, `CSI 15;<mod>~`); Alt+key as ESC plus the key; the kitty keyboard protocol (flags pushed, popped, set and queried per screen; the disambiguate flag at least, so Shift+Enter is `CSI 13;2u`); a pure `keys` module that encodes, unit-tested against kitty's tables | fwrender (Alt characters and modifier state per event), vterm (the flag stack, carried over the wire for pane hosts), fwterm | Claude Code inserts a newline on Shift+Enter in a pane on Windows and on Linux; vim and a shell still get what they got before for the unmodified keys |
-| W2 | **Answer the probes.** DA2, XTVERSION (`fwterm <version>`), DECRQM for the modes vterm keeps (2026 among them), OSC 10/11/12 queries from the theme, the kitty `CSI ? u` query, the 7501 `?` query | the reply path the pane reader already has; vterm for mode state | each query, sent from inside a pane, gets the documented reply (a test per query, and a probe script in a window) |
-| W3 | **OSC 7501 into the agent layer.** Each pane's last status (idle, working, done, blocked with its kind and message, error) becomes an agent glyph and, for blocked, done and error, an ask; a status ends when its process exits or at the next OSC 133 A, as the specification says | vterm (`Notice::Status`), wire, `agents.rs`, the strip | a real Claude Code ≥ 2.1.295 in a pane shows working, then waiting on you, then done, without atrium |
+| W2 | **Answer the probes.** DA2, XTVERSION (`fwterm <version>`), DECRQM for the modes vterm keeps (2026 among them), OSC 10/11/12 queries from the theme, the kitty `CSI ? u` query (the 7501 `?` query moved to W3, see below) | the reply path the pane reader already has; vterm for mode state | each query, sent from inside a pane, gets the documented reply (a test per query, and a probe script in a window) |
+| W3 | **OSC 7501 into the agent layer.** Answer the `OSC 7501 ; ?` query (`OSC 7501 ; ? ST`), then each pane's last status (idle, working, done, blocked with its kind and message, error) becomes an agent glyph and, for blocked, done and error, an ask; a status ends when its process exits or at the next OSC 133 A, as the specification says | vterm (`Notice::Status`), wire, `agents.rs`, the strip | a real Claude Code ≥ 2.1.295 in a pane shows working, then waiting on you, then done, without atrium |
 | W4 | **Links, clipboard, cwd, focus.** OSC 8 per cell and plain URL matching, opened with Ctrl+click; OSC 52 set (query refused by default, since it would hand the clipboard to any program); OSC 7, with new splits starting in the pane's directory; focus reports | ansi (a link id per cell), vterm, fwrender (a focus event), fwterm | each checked in a window, and the hidden-pane and pane-host paths carry the new state |
 
 **ConPTY is transparent to all of this (probed 2026-12-06).** OpenConsole sits
@@ -2290,6 +2290,38 @@ the kitty flags itself, and its output carries OSC 7501, which W3 is to read.
 *Not checked:* a real keyboard on a non-US layout (the kitty code of a shifted
 punctuation key is the character, not the unshifted key, since which key
 typed it is not known), Wayland in a window, and the kitty flags beyond 1.
+
+**W2, built 2026-12-07.** [`probes.rs`](../crates/fwterm/src/probes.rs)
+answers DA2 (`CSI > 0;10;1 c`, Windows Terminal's), XTVERSION
+(`DCS > | fwterm <version> ST`), DECRQM for the twelve private modes vterm
+keeps (set 1, reset 2, others 0; ANSI modes 0), and OSC 10, 11 and 12 with the
+theme's text and background colours, each reply ending as its query did.
+The colours are set before the first pane starts, passed to a pane host as
+`--host-colors`, and sent again (`ToHost::Colors`, tag 16) when the settings
+sheet changes the theme. Answering `OSC 7501 ; ?` moved to W3. The
+specification makes that reply mean the terminal follows programs' status,
+and a research pass reports that Claude Code then stops putting its status
+glyph in the title, which is where the strip shows it today (unverified). So
+it ships with the code that shows the statuses. All
+the scanners that must see every byte now share one tokenizer
+([`seq.rs`](../crates/fwterm/src/seq.rs)): one pass per chunk, and nothing
+allocated for a sequence that is not one of theirs. That fixed a cost W1 had
+shipped. W1's scanner built a parameter list for every CSI and measured
+**399 MiB/s** median (p90 342) on SGR-dense output (a sequence every ~16
+bytes), about one pane's pipe-lane speed. The shared scan, keyboard modes
+and probes included, measures **1,256 MiB/s** median (p90 1,211) on the same
+input and **4,448** (p90 4,126) on plain text. Each figure is 41 samples of
+16 MiB, release build, from `probes::bench` and a scratch build of W1's
+`keymode.rs`. End-to-end throughput was not re-measured.
+*Checked:* 13 new unit tests (`seq`, `probes`; `keymode` and `wire`
+updated); gate green (475 tests) and a Linux type check. In a window, on both lanes, with the bundled ConPTY and no input
+sent, a Node probe asked `CSI ? u`, `CSI > c`, `CSI > q`, `CSI ? 2026 $ p`,
+`OSC 11 ; ? ST`, `OSC 10 ; ? BEL` and DA1, and got each answer once, in that
+order, before DA1's: `?0u`, `>0;10;1c`, `fwterm 0.3.0`, `2026;2$y`, Mirai's
+`060b12` and `dff6ff`. After it set 2026 it got `2026;1$y`. OpenConsole added
+no replies of its own. *Not checked:* a theme change reaching a running pane
+host in a window (the message is unit-tested on the wire), and XTGETTCAP,
+which is still unanswered.
 
 **After W1-W4 (proposals, not ordered).**
 - *An unread queue.* A ring on each pane with something unread (a 7501
