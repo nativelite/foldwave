@@ -9,8 +9,10 @@
 //! half block, so a cell is two pixels, one above the other, each its own
 //! colour, and the pane is a small picture `cols` wide and `2 * rows` high.
 //!
-//! A program that speaks within [`GRACE`] never shows it. It takes no key
-//! and holds nothing back: the pane under it is live throughout.
+//! The window's first panes show it at once and whole, about a second; in
+//! a pane opened later a program that speaks within [`GRACE`] never shows
+//! it. It takes no key and holds nothing back: the pane under it is live
+//! throughout.
 
 use std::time::{Duration, Instant};
 
@@ -18,6 +20,8 @@ use std::time::{Duration, Instant};
 pub const GRACE: Duration = Duration::from_millis(120);
 /// The point to the open disc.
 pub const OPEN: Duration = Duration::from_millis(450);
+/// The least the open disc is held before it closes.
+pub const HOLD: Duration = Duration::from_millis(300);
 /// The open disc to nothing.
 pub const CLOSE: Duration = Duration::from_millis(260);
 /// A program that never speaks is not waited for past this.
@@ -77,11 +81,21 @@ impl Scan {
 }
 
 /// One pane's fold, from the pane's start.
+///
+/// Once it shows it plays through: it opens whole and holds a moment
+/// before it closes, however soon the program speaks, so it is never a
+/// flicker. A window's first panes show it at once ([`Fold::at_launch`]);
+/// a pane opened later waits [`GRACE`] first, and a quick program there
+/// never shows it.
 #[derive(Debug, Clone, Copy)]
 pub struct Fold {
     born: Instant,
-    /// When it began to close, and how open it was then.
-    closing: Option<(Instant, f32)>,
+    /// What the caption counts from: the pane's start, or the window's.
+    since: Instant,
+    /// How long the program is given before the fold shows.
+    grace: Duration,
+    /// When the program spoke (or was given up on).
+    spoke: Option<Instant>,
 }
 
 /// Where a fold is at some moment.
@@ -99,51 +113,63 @@ impl Fold {
     pub fn new(now: Instant) -> Fold {
         Fold {
             born: now,
-            closing: None,
+            since: now,
+            grace: GRACE,
+            spoke: None,
         }
     }
 
-    /// How long the pane has waited for its program.
+    /// The fold of a pane the window opens with: shown at once, and its
+    /// caption counts from `begun`, when fwterm itself started.
+    pub fn at_launch(self, begun: Instant) -> Fold {
+        Fold {
+            since: begun,
+            grace: Duration::ZERO,
+            ..self
+        }
+    }
+
+    /// How long the program has been waited for.
     pub fn waited(&self, now: Instant) -> Duration {
-        let end = self.closing.map_or(now, |(at, _)| at);
-        end.saturating_duration_since(self.born)
+        self.spoke
+            .unwrap_or(now)
+            .saturating_duration_since(self.since)
     }
 
-    fn open_at(&self, now: Instant) -> f32 {
-        let shown = now
-            .saturating_duration_since(self.born)
-            .saturating_sub(GRACE);
-        (shown.as_secs_f32() / OPEN.as_secs_f32()).min(1.0)
-    }
-
-    /// The program spoke (or the wait is over): close from wherever it is.
+    /// The program spoke: the fold closes once it has played through.
     /// Asked again, nothing changes.
     pub fn close(&mut self, now: Instant) {
-        if self.closing.is_none() {
-            self.closing = Some((now, self.open_at(now)));
-        }
+        self.spoke.get_or_insert(now);
     }
 
     pub fn stage(&mut self, now: Instant) -> Stage {
-        if self.closing.is_none() && now.saturating_duration_since(self.born) >= LIMIT {
-            self.close(self.born + LIMIT);
+        if self.spoke.is_none() && now.saturating_duration_since(self.born) >= LIMIT {
+            self.spoke = Some(self.born + LIMIT);
         }
-        let t = now.saturating_duration_since(self.born).as_secs_f32();
-        match self.closing {
-            Some((at, from)) => {
-                let gone = now.saturating_duration_since(at).as_secs_f32() / CLOSE.as_secs_f32();
-                let open = from * (1.0 - gone);
-                if open <= 0.0 {
-                    Stage::Done
-                } else {
-                    Stage::Showing { open, t }
-                }
-            }
-            None if now.saturating_duration_since(self.born) < GRACE => Stage::Waiting,
-            None => Stage::Showing {
-                open: self.open_at(now),
+        let shown_from = self.born + self.grace;
+        match self.spoke {
+            Some(spoke) if spoke < shown_from => return Stage::Done,
+            None if now < shown_from => return Stage::Waiting,
+            _ => {}
+        }
+        let shown = now.saturating_duration_since(shown_from);
+        let t = shown.as_secs_f32();
+        let opening = (t / OPEN.as_secs_f32()).min(1.0);
+        let Some(spoke) = self.spoke else {
+            return Stage::Showing { open: opening, t };
+        };
+        let closes = spoke.max(shown_from + OPEN + HOLD);
+        if now < closes {
+            return Stage::Showing { open: opening, t };
+        }
+        let gone = now.saturating_duration_since(closes).as_secs_f32() / CLOSE.as_secs_f32();
+        if gone >= 1.0 {
+            Stage::Done
+        } else {
+            Stage::Showing {
+                open: 1.0 - gone,
                 t,
-            },
+            }
         }
     }
 }
@@ -282,15 +308,23 @@ pub enum Tone {
     Dim,
 }
 
+/// What fwterm's own start took, for the caption and the start trace: the
+/// window to open, the renderer to start, and the panes to be made.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StartTimes {
+    pub window: Duration,
+    pub renderer: Duration,
+    pub panes: Duration,
+}
+
 /// The line under the disc, and the column it starts at to sit centred in
 /// `cols`: `FOLD ›`, the program waited for and for how long; where there
-/// is room, what the window itself took to open (`window`) and its
-/// renderer to start (`renderer`), so a slow start says where it went.
+/// is room, what fwterm's own start took, so a slow start says where it
+/// went.
 pub fn caption(
     program: &str,
     waited: Duration,
-    window: Duration,
-    renderer: Duration,
+    start: &StartTimes,
     cols: usize,
 ) -> (usize, Vec<(char, Tone)>) {
     let name = program
@@ -301,9 +335,10 @@ pub fn caption(
     let lead = "FOLD ›";
     let short = format!("  {name}  {:.1} s", waited.as_secs_f32());
     let long = format!(
-        "{short}  ·  window {} ms  ·  renderer {} ms",
-        window.as_millis(),
-        renderer.as_millis()
+        "{short}  ·  window {} ms  ·  renderer {} ms  ·  panes {} ms",
+        start.window.as_millis(),
+        start.renderer.as_millis(),
+        start.panes.as_millis()
     );
     let width = |s: &str| lead.chars().count() + s.chars().count();
     let rest = if width(&long) + 2 <= cols {
@@ -350,28 +385,45 @@ mod tests {
     }
 
     #[test]
-    fn a_quick_program_never_shows_it_and_a_slow_one_opens_and_closes() {
+    fn a_fold_plays_through_once_shown_and_a_quick_program_never_shows_it() {
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
-        // Spoke within the grace: never shown.
-        let mut quick = Fold::new(t0);
-        assert_eq!(quick.stage(at(50)), Stage::Waiting);
-        quick.close(at(80));
-        assert_eq!(quick.stage(at(81)), Stage::Done);
-        // A slow one opens fully, holds, and closes from where it was.
-        let mut slow = Fold::new(t0);
         let open = |f: &mut Fold, ms| match f.stage(at(ms)) {
             Stage::Showing { open, .. } => open,
             other => panic!("at {ms} ms: {other:?}"),
         };
-        assert!(open(&mut slow, 200) < 0.3);
-        assert_eq!(open(&mut slow, 1000), 1.0);
-        slow.close(at(2000));
-        slow.close(at(2100)); // asked twice: the first stands
-        let half = open(&mut slow, 2130);
+        // A later pane whose program speaks within the grace: never shown.
+        let mut quick = Fold::new(t0);
+        assert_eq!(quick.stage(at(50)), Stage::Waiting);
+        quick.close(at(80));
+        assert_eq!(quick.stage(at(81)), Stage::Done);
+        assert_eq!(quick.stage(at(500)), Stage::Done);
+        // One that speaks just after the fold showed: it still opens whole,
+        // holds, and only then closes.
+        let mut soon = Fold::new(t0);
+        assert!(open(&mut soon, 150) < 0.1);
+        soon.close(at(160));
+        soon.close(at(300)); // asked twice: the first stands
+        assert_eq!(open(&mut soon, 120 + 450), 1.0);
+        assert_eq!(open(&mut soon, 120 + 450 + 299), 1.0);
+        let half = open(&mut soon, 120 + 450 + 300 + 130);
         assert!(half > 0.4 && half < 0.6, "{half}");
-        assert_eq!(slow.stage(at(2000 + 261)), Stage::Done);
-        assert_eq!(slow.waited(at(5000)), Duration::from_millis(2000));
+        assert_eq!(soon.stage(at(120 + 450 + 300 + 261)), Stage::Done);
+        assert_eq!(soon.waited(at(5000)), Duration::from_millis(160));
+        // A slow one closes when its program speaks.
+        let mut slow = Fold::new(t0);
+        assert_eq!(open(&mut slow, 1999), 1.0);
+        slow.close(at(2000));
+        assert!(open(&mut slow, 2130) < 0.6);
+        assert_eq!(slow.stage(at(2261)), Stage::Done);
+        // The window's first panes: at once, counted from fwterm's start,
+        // whole even for a program that spoke before the first frame.
+        let mut first = Fold::new(at(200)).at_launch(t0);
+        first.close(at(210));
+        assert!(open(&mut first, 201) < 0.1);
+        assert_eq!(open(&mut first, 200 + 450 + 200), 1.0);
+        assert_eq!(first.stage(at(200 + 450 + 300 + 261)), Stage::Done);
+        assert_eq!(first.waited(at(900)), Duration::from_millis(210));
         // One that never speaks is let go.
         let mut silent = Fold::new(t0);
         assert_eq!(open(&mut silent, 11_000), 1.0);
@@ -445,11 +497,15 @@ mod tests {
     fn the_caption_names_the_program_and_fits() {
         let ms = Duration::from_millis;
         let text = |cols| {
+            let start = StartTimes {
+                window: ms(12),
+                renderer: ms(180),
+                panes: ms(95),
+            };
             let (at, line) = caption(
                 "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
                 ms(1240),
-                ms(12),
-                ms(180),
+                &start,
                 cols,
             );
             (at, line.iter().map(|c| c.0).collect::<String>())
@@ -457,12 +513,12 @@ mod tests {
         let (at, wide) = text(100);
         assert_eq!(
             wide,
-            "FOLD ›  pwsh  1.2 s  ·  window 12 ms  ·  renderer 180 ms"
+            "FOLD ›  pwsh  1.2 s  ·  window 12 ms  ·  renderer 180 ms  ·  panes 95 ms"
         );
         assert_eq!(at, (100 - wide.chars().count()) / 2);
         assert_eq!(text(40).1, "FOLD ›  pwsh  1.2 s");
         assert_eq!(text(12).1, "FOLD ›");
-        let (_, line) = caption("/bin/bash", ms(300), ms(1), ms(1), 30);
+        let (_, line) = caption("/bin/bash", ms(300), &StartTimes::default(), 30);
         assert_eq!(line[0].1, Tone::Accent);
         assert_eq!(line.last().unwrap().1, Tone::Dim);
         assert!(line

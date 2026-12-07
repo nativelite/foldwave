@@ -2648,14 +2648,6 @@ keys:
         fold: Option<splash::Fold>,
     }
 
-    /// What the window took to open and its renderer to start, for the
-    /// fold's caption.
-    #[derive(Debug, Clone, Copy, Default)]
-    struct StartTimes {
-        window: Duration,
-        renderer: Duration,
-    }
-
     impl Pane {
         /// Give the pane new cells; its emulator and program follow.
         fn place(&mut self, rect: Rect) {
@@ -2729,7 +2721,7 @@ keys:
         fn draw_fold(
             &mut self,
             now: Instant,
-            start: &StartTimes,
+            start: &splash::StartTimes,
             frame: &mut Frame,
             pen: &mut Pen,
         ) {
@@ -2778,7 +2770,7 @@ keys:
                 return;
             }
             let program = self.program.first().map(String::as_str).unwrap_or("");
-            let (at, line) = splash::caption(program, waited, start.window, start.renderer, r.cols);
+            let (at, line) = splash::caption(program, waited, start, r.cols);
             for (i, (ch, tone)) in line.into_iter().enumerate() {
                 let glyph = slot(ch, pen);
                 let fg = match tone {
@@ -4066,10 +4058,10 @@ keys:
             })
         }
 
-        /// A new pane's fold; none where a test or a benchmark reads the
-        /// frames (`--pipe`, `--stats`).
+        /// A new pane's fold; none with `fold = off`, or where a test or a
+        /// benchmark reads the frames (`--pipe`, `--stats`).
         fn fold(&self) -> Option<splash::Fold> {
-            (!self.args.pipe && self.args.stats.is_none())
+            (!self.args.pipe && self.args.stats.is_none() && settings().1.fold.unwrap_or(true))
                 .then(|| splash::Fold::new(Instant::now()))
         }
     }
@@ -5004,9 +4996,10 @@ keys:
             }
         };
 
-        let start_times = StartTimes {
+        let mut start_times = splash::StartTimes {
             window: window_took,
             renderer: renderer_from.elapsed(),
+            panes: Duration::ZERO,
         };
         let mut gpu_faults = GpuFaults::default();
         // foldwave's icon, drawn at the sizes a window icon may need.
@@ -5021,7 +5014,9 @@ keys:
         // --pipe or --stats, which tests and benchmarks use).
         let fresh = logstore::app_dir(logstore::user_base())
             .is_some_and(|a| !logstore::settings_path(&a).exists());
+        let mut asked = false;
         if args.first_run || (fresh && !args.pipe && args.stats.is_none()) {
+            asked = true;
             let (s, end) = ask_first_run(surface, &mut atlas, &mut raster, &mut gpu_faults)?;
             surface = s;
             if let FirstRunEnd::Closed = end {
@@ -5029,6 +5024,10 @@ keys:
             }
         }
         let (w, h) = surface.window().client_size();
+        // What the start is counted from, for the fold's caption and the
+        // start trace: fwterm's own, or the end of the first run's questions.
+        let panes_from = Instant::now();
+        let counted_from = if asked { panes_from } else { begun };
         // Each pane runs the program after `--`, else the settings file's
         // `shell =`, else cmd.exe.
         let resolved;
@@ -5134,6 +5133,15 @@ keys:
             .iter()
             .map(|&(id, rect)| spawner.spawn(id, rect))
             .collect::<io::Result<Vec<Pane>>>()?;
+        // The panes the window opens with show the fold at once and whole.
+        start_times.panes = panes_from.elapsed();
+        for p in &mut panes {
+            p.fold = p.fold.map(|f| f.at_launch(counted_from));
+        }
+        // FOLDWAVE_TRACE_START: say what the start took once a program
+        // has spoken, for whoever is finding out where a slow start goes.
+        let mut trace_start = std::env::var_os("FOLDWAVE_TRACE_START").is_some();
+        let mut first_frame: Option<Duration> = None;
         let waker = surface.window().waker();
         // Claude Code's teams (§8.7c, slice 4): the host channel the panes'
         // tmux shim talks to; a connect wakes this loop.
@@ -5300,16 +5308,39 @@ keys:
                     {
                         fold.close(now);
                     }
-                    if fold.stage(now) == splash::Stage::Done {
-                        p.fold = None;
-                        p.shared.pending.store(true, Ordering::Release);
-                    } else if !p.visible() {
+                    let wait = match fold.stage(now) {
+                        splash::Stage::Done => {
+                            p.fold = None;
+                            p.shared.pending.store(true, Ordering::Release);
+                            continue;
+                        }
+                        // Nothing to draw yet: look again in a tick.
+                        splash::Stage::Waiting => splash::TICK,
                         // Behind a zoomed pane: it runs on unseen.
-                    } else if since_draw >= splash::TICK {
-                        p.shared.pending.store(true, Ordering::Release);
-                    } else {
-                        fold_wait = Some(splash::TICK - since_draw);
-                    }
+                        splash::Stage::Showing { .. } if !p.visible() => continue,
+                        splash::Stage::Showing { .. } if since_draw >= splash::TICK => {
+                            p.shared.pending.store(true, Ordering::Release);
+                            continue;
+                        }
+                        splash::Stage::Showing { .. } => splash::TICK - since_draw,
+                    };
+                    fold_wait = Some(fold_wait.map_or(wait, |w| w.min(wait)));
+                }
+                if trace_start
+                    && panes
+                        .iter()
+                        .any(|p| p.shared.spoken.load(Ordering::Acquire))
+                {
+                    trace_start = false;
+                    say!(
+                        "fwterm start: window {} ms, renderer {} ms, panes {} ms, \
+                         first frame at {} ms, a program spoke at {} ms",
+                        start_times.window.as_millis(),
+                        start_times.renderer.as_millis(),
+                        start_times.panes.as_millis(),
+                        first_frame.map_or(0, |d| d.as_millis()),
+                        counted_from.elapsed().as_millis()
+                    );
                 }
             }
             // Sleep until an event, new output, or the next allowed frame.
@@ -7069,6 +7100,7 @@ keys:
                 }
                 frame.clear_damage();
                 last_draw = Some(Instant::now());
+                first_frame.get_or_insert_with(|| counted_from.elapsed());
                 if args.stats.is_some() {
                     frames.push(activity.epoch.elapsed().as_nanos() as u64);
                 }
