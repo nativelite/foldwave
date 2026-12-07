@@ -22,13 +22,16 @@ pub enum Event {
         /// `true` for down (including auto-repeat), `false` for up.
         down: bool,
     },
+    /// A character typed with Alt held (`WM_SYSCHAR`), which a terminal
+    /// sends as ESC and the character; it follows its [`Event::SysKey`].
+    /// Alt+Space is not one: it opens the window menu.
+    AltChar(char),
     /// The mouse wheel turned (`WM_MOUSEWHEEL`): `delta` in Windows units,
     /// 120 per notch, positive away from the user.
     Wheel(i32),
     /// A key went down or up with Alt held (`WM_SYSKEYDOWN` / `WM_SYSKEYUP`),
     /// or F10. Windows still acts on these (Alt+F4 closes the window); the
-    /// characters they would type (`WM_SYSCHAR`) are dropped, except Alt+Space
-    /// for the window menu, so they do not beep.
+    /// character such a key types comes after it as [`Event::AltChar`].
     SysKey {
         /// Virtual-key code.
         vk: u32,

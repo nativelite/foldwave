@@ -56,6 +56,9 @@ pub enum FromHost {
     /// What the program said rather than drew (a title, a bell, a toast,
     /// progress; `vterm::Notice`): the window shows it (design §8.7c).
     Notice(vterm::Notice),
+    /// The keyboard modes the program asked for changed
+    /// (`keymode::Mode::packed`): the window encodes keys by them.
+    KeyMode(u8),
 }
 
 /// To the host.
@@ -358,6 +361,7 @@ const T_EXITED: u8 = 3;
 const T_HISTORY: u8 = 4;
 const T_BLOCK: u8 = 5;
 const T_NOTICE: u8 = 6;
+const T_KEYMODE: u8 = 7;
 const T_INPUT: u8 = 11;
 const T_RESIZE: u8 = 12;
 const T_SHED: u8 = 13;
@@ -650,6 +654,10 @@ impl FromHost {
                 }
                 T_NOTICE
             }
+            FromHost::KeyMode(m) => {
+                b.push(*m);
+                T_KEYMODE
+            }
         };
         write_frame(w, tag, &b)
     }
@@ -750,6 +758,7 @@ impl FromHost {
                     _ => return Err(bad()),
                 })
             }
+            T_KEYMODE => FromHost::KeyMode(b.u8()?),
             T_BLOCK => {
                 let generation = b.u32()?;
                 let block = b.u64()?;
@@ -1030,6 +1039,7 @@ mod tests {
                 state: 2,
                 percent: 100,
             }),
+            FromHost::KeyMode(0x81),
         ];
         for m in &msgs {
             let mut b = Vec::new();

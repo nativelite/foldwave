@@ -68,6 +68,10 @@ mod indexer;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod install;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod keymode;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod keys;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod layout;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod logstore;
@@ -129,6 +133,8 @@ mod app {
     use crate::governor::{self, Hidden, Level, Place};
     use crate::indexer;
     use crate::install;
+    use crate::keymode;
+    use crate::keys;
     use crate::layout::{neighbor, pane_at, Dir, Layout, PaneId, Placement, Rect, Toward};
     use crate::logstore;
     use crate::mouse;
@@ -148,7 +154,7 @@ mod app {
     use std::collections::{HashMap, HashSet};
     use std::io;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
     use std::sync::mpsc::SyncSender;
     use std::sync::{Arc, Mutex, Weak};
     use std::time::{Duration, Instant};
@@ -782,23 +788,6 @@ keys:
                 out.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
             }
         }
-    }
-
-    /// Bytes for the shell for a key with no character (VT sequences).
-    fn key_bytes(vk: u32) -> Option<&'static [u8]> {
-        Some(match vk {
-            0x26 => b"\x1b[A",  // up
-            0x28 => b"\x1b[B",  // down
-            0x27 => b"\x1b[C",  // right
-            0x25 => b"\x1b[D",  // left
-            0x24 => b"\x1b[H",  // home
-            0x23 => b"\x1b[F",  // end
-            0x2D => b"\x1b[2~", // insert
-            0x2E => b"\x1b[3~", // delete
-            0x21 => b"\x1b[5~", // page up
-            0x22 => b"\x1b[6~", // page down
-            _ => return None,
-        })
     }
 
     /// The program on the other side, in either lane.
@@ -2537,6 +2526,9 @@ keys:
         /// not fair, and a reader that releases and immediately re-takes it
         /// otherwise holds the renderer off for tens of milliseconds.
         want: AtomicBool,
+        /// The keyboard modes the program asked for (`keymode::Mode`,
+        /// packed): from the pane's reader, or an isolated pane's host.
+        keymode: AtomicU8,
     }
 
     /// When output flowed, across every pane, for `--stats`.
@@ -3650,6 +3642,7 @@ keys:
             let mut watcher = fwbench::terminal::Watcher::new();
             let mut scanner = ansi::MarkScanner::new();
             let mut alt_scanner = altscreen::Scanner::default();
+            let mut key_scanner = keymode::Scanner::default();
             let mut speech = Some(splash::Scan::default());
             let mut found = Vec::new();
             loop {
@@ -3662,7 +3655,19 @@ keys:
                     speech = None;
                     shared.spoken.store(true, Ordering::Release);
                 }
+                // The keyboard modes the program asks for, read whether or
+                // not the pane is parsing (design §8.7d, W1).
+                let key_replies = key_scanner.feed(&buf[..n]);
+                let mode = key_scanner.mode().packed();
+                if shared.keymode.swap(mode, Ordering::AcqRel) != mode {
+                    shared.pending.store(true, Ordering::Release);
+                }
                 if let Some(session) = session.as_ref().and_then(Weak::upgrade) {
+                    // Before the Watcher's: a kitty query is answered
+                    // before the DA1 that programs send after it.
+                    if !key_replies.is_empty() {
+                        let _ = session.lock().unwrap().write(&key_replies);
+                    }
                     for reply in watcher.replies(&buf[..n]) {
                         // Where the cursor really is (the banner moved it),
                         // as of the bytes before this chunk.
@@ -3959,6 +3964,7 @@ keys:
                 paused_at: AtomicU64::new(0),
                 catching_up: AtomicBool::new(false),
                 want: AtomicBool::new(false),
+                keymode: AtomicU8::new(0),
             });
             let (log, pane_dir) = match &self.logs.store {
                 // The pane host logs; this window only reads the logs.
@@ -4232,6 +4238,9 @@ keys:
                         }
                         continue;
                     }
+                    Ok(wire::FromHost::KeyMode(m)) => {
+                        shared.keymode.store(m, Ordering::Release);
+                    }
                     Ok(wire::FromHost::Notice(n)) => {
                         shared.notices.lock().unwrap().push(n);
                     }
@@ -4243,7 +4252,9 @@ keys:
                     }
                     Err(_) => {
                         // The host ended without saying so: it crashed. The
-                        // window restarts it (see `Spawner::restart`).
+                        // window restarts it (see `Spawner::restart`). The
+                        // new program starts with no keyboard modes asked for.
+                        shared.keymode.store(0, Ordering::Release);
                         shared.host_died.store(true, Ordering::Release);
                         wake();
                         return;
@@ -5895,7 +5906,10 @@ keys:
                             layout_dirty = true;
                             continue;
                         }
-                        Event::Char(_) | Event::Key { .. } | Event::SysKey { .. } => continue,
+                        Event::Char(_)
+                        | Event::AltChar(_)
+                        | Event::Key { .. }
+                        | Event::SysKey { .. } => continue,
                         _ => {}
                     }
                 }
@@ -6047,7 +6061,7 @@ keys:
                             layout_dirty = true;
                             continue;
                         }
-                        Event::Char(_) => continue,
+                        Event::Char(_) | Event::AltChar(_) => continue,
                         Event::Key { vk, down: true }
                             if !(vk == 0x46
                                 && crate::plat::ctrl_down()
@@ -6067,7 +6081,25 @@ keys:
                         clear(&mut selection, &panes);
                         char_bytes(c, &mut input);
                     }
+                    Event::AltChar(_) if drop_char => drop_char = false,
+                    Event::AltChar(c) => {
+                        panes[fi].back = 0;
+                        clear(&mut selection, &panes);
+                        let mods = keys::Mods {
+                            shift: crate::plat::shift_down(),
+                            alt: true,
+                            ctrl: crate::plat::ctrl_down(),
+                        };
+                        let mode = keymode::Mode::unpacked(
+                            panes[fi].shared.keymode.load(Ordering::Acquire),
+                        );
+                        input.extend_from_slice(&keys::encode_alt_char(c, mods, mode));
+                    }
                     Event::Key { vk, down: true } => {
+                        // A key's typed character follows it at once, so a
+                        // drop asked for by an earlier key that typed none
+                        // must not reach this key's.
+                        drop_char = false;
                         let (ctrl, shift) = (crate::plat::ctrl_down(), crate::plat::shift_down());
                         // AltGr is Ctrl+Alt: leave its characters alone.
                         let ctrl = ctrl && !crate::plat::alt_down();
@@ -6301,15 +6333,45 @@ keys:
                             0x21 if shift => pane.back += page,
                             0x22 if shift => pane.back = pane.back.saturating_sub(page),
                             _ => {
-                                if let Some(b) = key_bytes(vk) {
+                                // The key as the program asked for keys
+                                // (design §8.7d, W1); its typed character,
+                                // if any, is then dropped. With AltGr
+                                // (Ctrl+Alt) held, a key that types is left
+                                // to what it types.
+                                let alt = crate::plat::alt_down();
+                                let raw_ctrl = crate::plat::ctrl_down();
+                                let key = keys::Key::from_vk(vk).filter(|k| {
+                                    !(raw_ctrl
+                                        && alt
+                                        && matches!(
+                                            k,
+                                            keys::Key::Text(_)
+                                                | keys::Key::Space
+                                                | keys::Key::Enter
+                                                | keys::Key::Tab
+                                                | keys::Key::Backspace
+                                                | keys::Key::Escape
+                                        ))
+                                });
+                                let mods = keys::Mods {
+                                    shift,
+                                    alt,
+                                    ctrl: raw_ctrl,
+                                };
+                                let mode = keymode::Mode::unpacked(
+                                    pane.shared.keymode.load(Ordering::Acquire),
+                                );
+                                if let Some(b) = key.and_then(|k| keys::encode(k, mods, mode)) {
                                     pane.back = 0;
-                                    input.extend_from_slice(b);
+                                    input.extend_from_slice(&b);
+                                    drop_char = true;
                                 }
                             }
                         }
                         pane.shared.pending.store(true, Ordering::Release);
                     }
                     Event::SysKey { vk, down: true } => {
+                        drop_char = false;
                         let shift = crate::plat::shift_down();
                         let r = panes[fi].rect;
                         let dir = match vk {
@@ -6396,6 +6458,35 @@ keys:
                             if let Some(next) = neighbor(&placement.panes, focus, to) {
                                 focus = next;
                                 layout_dirty = true;
+                            }
+                        }
+                        if dir.is_some() || toward.is_some() {
+                            // foldwave's: the character it types is not sent.
+                            drop_char = true;
+                        } else if vk != 0x20 && find_bar.is_none() {
+                            // Any other key with Alt, and F10, as the program
+                            // asked for keys; a key that types is left to its
+                            // `AltChar` unless the kitty protocol encodes it.
+                            // (Alt+Space is the window menu's; the search bar,
+                            // while open, keeps keys from the program.)
+                            let mods = keys::Mods {
+                                shift,
+                                alt: crate::plat::alt_down(),
+                                ctrl: crate::plat::ctrl_down(),
+                            };
+                            if let Some(i) = panes.iter().position(|p| p.id == focus) {
+                                let pane = &mut panes[i];
+                                let mode = keymode::Mode::unpacked(
+                                    pane.shared.keymode.load(Ordering::Acquire),
+                                );
+                                if let Some(b) =
+                                    keys::Key::from_vk(vk).and_then(|k| keys::encode(k, mods, mode))
+                                {
+                                    pane.back = 0;
+                                    input.extend_from_slice(&b);
+                                    drop_char = true;
+                                    pane.shared.pending.store(true, Ordering::Release);
+                                }
                             }
                         }
                     }
@@ -7590,6 +7681,7 @@ keys:
                 paused_at: AtomicU64::new(0),
                 catching_up: AtomicBool::new(false),
                 want: AtomicBool::new(false),
+                keymode: AtomicU8::new(0),
             })
         }
 
@@ -7855,8 +7947,13 @@ keys:
             char_bytes('\r', &mut out);
             char_bytes('界', &mut out);
             assert_eq!(out, b"a\x7f\r\xe7\x95\x8c");
-            assert_eq!(key_bytes(0x26), Some(&b"\x1b[A"[..]));
-            assert_eq!(key_bytes(0x41), None, "letters come as characters");
+            // Keys with no character: `keys`, tested there.
+            let up = keys::Key::from_vk(0x26).unwrap();
+            let plain = keymode::Mode::default();
+            assert_eq!(
+                keys::encode(up, keys::Mods::default(), plain),
+                Some(b"\x1b[A".to_vec())
+            );
         }
     }
 }

@@ -401,6 +401,17 @@ impl Inner {
         for c in self.keys.typed(key).chars() {
             self.push(Event::Char(c));
         }
+        // With Alt held nothing is typed; what the key would type without
+        // it is the terminal's, as on Windows (`WM_SYSCHAR`).
+        if self.keys.mods & keys::MOD_ALT != 0 {
+            let held = self.keys.mods;
+            self.keys.mods &= !keys::MOD_ALT;
+            let typed = self.keys.typed(key);
+            self.keys.mods = held;
+            for c in typed.chars() {
+                self.push(Event::AltChar(c));
+            }
+        }
     }
 
     fn key_up(&mut self, key: u32) {

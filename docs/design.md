@@ -2256,6 +2256,41 @@ writes reaches a program that is reading it as a reply, rather than as typed
 input. It arrives as typed input, and that is how every terminal on Windows
 answers.
 
+**W1, built 2026-12-07.** [`keys.rs`](../crates/fwterm/src/keys.rs) encodes
+a key by the modes the program asked for, and
+[`keymode.rs`](../crates/fwterm/src/keymode.rs) reads those modes from the
+pane's output: DECCKM, and the kitty flag stacks (one per screen, entries
+capped at 16), with `CSI ? u` answered. Only flag 1 is supported, so flags a
+program pushes are masked to it and a query reports what is in force. The
+scanner runs on the pane's reader over every byte, beside the Watcher
+(whose DA1 reply goes after the kitty one, the order the detection handshake
+needs), so a hidden, shed pane still answers and still tracks its modes. A
+pane host tells the window its modes with a new wire message
+(`FromHost::KeyMode`, tag 7), sent when they change. A host that crashes
+resets them. fwrender reports a character typed with Alt held as
+`Event::AltChar`, from `WM_SYSCHAR` on Windows and on Wayland from what the key
+would type without Alt. Where fwterm already binds a key (Alt+arrows, Alt+Shift
+splits, Ctrl+Shift chords, Ctrl+Up/Down, Shift+PgUp/PgDn, plain F1), the
+binding is kept. A key's typed character is dropped only when its own key
+was encoded: the drop is cleared at every key press, so a key that types
+nothing can no longer swallow the next key's character. *Checked:* 22
+new unit tests. Gate green (462 tests), against the released `abus`, and a
+Linux type check (`--target x86_64-unknown-linux-gnu`). In a window, through
+the bundled ConPTY, on both lanes (pane host and `--no-log`), a Node program
+that pushed flag 1 received exactly: `CSI ? 1 u` then DA1's reply; Enter
+`\r`; Shift+Enter `CSI 13;2u`; Alt+x `CSI 120;3u`; Shift+Up `CSI 1;2A`; F5
+`CSI 15~`; Escape `CSI 27u`; Ctrl+A `CSI 97;5u`. After it popped: `\r`,
+`\r`, `ESC x`, `CSI 1;2A`, `CSI 15~`, `ESC`, `^A`. Keys went in as posted
+`WM_KEYDOWN`s, with Shift, Alt and Ctrl set in the window thread's key state
+through `AttachThreadInput` and `SetKeyboardState`, so no real input was
+made. **Claude Code 2.1.325 in a pane:** "hello", Shift+Enter, "world" typed
+into its prompt (never submitted) left the prompt holding two lines, `❯ hello`
+and `world`, read by replaying the pane log through vterm. Claude Code pushed
+the kitty flags itself, and its output carries OSC 7501, which W3 is to read.
+*Not checked:* a real keyboard on a non-US layout (the kitty code of a shifted
+punctuation key is the character, not the unshifted key, since which key
+typed it is not known), Wayland in a window, and the kitty flags beyond 1.
+
 **After W1-W4 (proposals, not ordered).**
 - *An unread queue.* A ring on each pane with something unread (a 7501
   status, OSC 9, the bell) and one key for the newest, as cmux has.

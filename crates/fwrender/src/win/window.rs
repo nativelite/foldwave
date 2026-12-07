@@ -1047,9 +1047,14 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: 
             // SAFETY: forwarding the message unchanged (Alt+F4, menu keys).
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
-        // Alt+Space opens the window menu; any other Alt+character would
-        // only beep.
-        WM_SYSCHAR if wparam != usize::from(b' ') => 0,
+        // Alt+Space opens the window menu; any other Alt+character is the
+        // terminal's (handled here, so it does not beep).
+        WM_SYSCHAR if wparam != usize::from(b' ') => {
+            if let Some(c) = char::from_u32(wparam as u32 & 0xFFFF) {
+                push(Event::AltChar(c));
+            }
+            0
+        }
         // Alt pressed and released on its own would enter menu mode, where
         // the next key selects from an invisible menu instead of reaching the
         // terminal. A terminal wants that key.
