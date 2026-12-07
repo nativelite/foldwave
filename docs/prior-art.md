@@ -323,8 +323,8 @@ None measures key-to-photon latency, frame pacing under load, memory or energy.
 | Text sizing, OSC 66 | kitty, Contour | https://raw.githubusercontent.com/kovidgoyal/kitty/master/docs/text-sizing-protocol.rst |
 | What a modern shell probes (fish) | OSC 133 with click events, OSC 7, 8, 52, kitty keyboard, modes 2004, 1004, 2031, XTVERSION, XTGETTCAP | https://raw.githubusercontent.com/fish-shell/fish-shell/master/doc_src/terminal-compatibility.rst |
 
-Where fwterm stands on each row has not been audited; the engine crates that
-answer it (`vterm`, `ansi`) are in other repositories.
+Where fwterm stands on each row was audited on 2026-12-06:
+[design §8.7d](design.md#87d-what-agent-clis-expect-of-a-terminal-and-what-fwterm-lacks-proposal-2026-12-06).
 
 ### Entries above that this supersedes
 
@@ -337,3 +337,26 @@ answer it (`vterm`, `ansi`) are in other repositories.
   https://raw.githubusercontent.com/MicrosoftDocs/terminal/main/TerminalDocs/tutorials/progress-bar-sequences.md
 - Alacritty and OSC 133: its escapes manual does not list it —
   https://raw.githubusercontent.com/alacritty/alacritty/master/extra/man/alacritty-escapes.7.scd
+
+## The field on 2026-12-06
+
+Gathered by a research pass on 2026-12-06 for [design §8.7d](design.md#87d-what-agent-clis-expect-of-a-terminal-and-what-fwterm-lacks-proposal-2026-12-06).
+Only the first two rows were re-read by hand; the rest are **as reported by
+that pass, unverified** until someone reads the source again.
+
+| What | Who | Source |
+| --- | --- | --- |
+| Claude Code ≥ 2.1.295 reports working / waiting on you / done through OSC 7501, with nothing to turn on; inside tmux it asks tmux instead | Claude Code | https://code.claude.com/docs/en/terminal-config.md |
+| Shift+Enter works without setup in terminals with the kitty keyboard protocol (Claude Code ≥ 2.1.269 for those not named); Windows Terminal before 1.25 and gnome-terminal cannot; desktop notifications only in Ghostty, kitty and iTerm2, "nothing" elsewhere unless `preferredNotifChannel` is `terminal_bell`; a Backspace sent as `^H` is read as Ctrl+Backspace on Windows | Claude Code | same page |
+| OSC 7501 specification (rev 0.4, 2026-10-10): idle, working, done, blocked (with a kind and a message), error; an `OSC 7501;?` query; working and blocked end at process exit or OSC 133 A | Rex | https://www.superlogical.com/rex/docs/build/program-status |
+| OSC 7501 in Microsoft's Intelligent Terminal; an agents sidebar; tabs that keep running after the window closes | Intelligent Terminal 0.3 | https://devblogs.microsoft.com/commandline/intelligent-terminal-v0-3-33-quality-improvements-across-agents-sidebar-and-sessions/ , https://devblogs.microsoft.com/commandline/intelligent-terminal-v0-3-a-new-way-to-see-and-manage-your-tabs-and-agents/ |
+| A failed command hands its context to an agent pane (any ACP agent) | Intelligent Terminal 0.1 | https://devblogs.microsoft.com/commandline/announcing-intelligent-terminal-version-0-1/ |
+| Session status per session (OSC 21337), a "Cockpit" window across windows | iTerm2 3.7.0 | https://iterm2.com/downloads/stable/iTerm2-3_7_0.changelog |
+| Notification rings on panes, an unread panel and a key for the newest unread, OSC 9/99/777 and a `notify` command for hooks; a sidebar with cwd, branch, PR and ports | cmux | https://raw.githubusercontent.com/manaflow-ai/cmux/HEAD/README.md |
+| Badges tied to a process id that clear when it exits | Wave 0.14.2 | https://docs.waveterm.dev/releasenotes |
+| Code review with comments sent to the agent; summary mode; PR chips | Warp | https://docs.warp.dev/changelog/2026.md |
+| Review scopes (uncommitted, branch, last turn) with inline comments | Codex app | https://developers.openai.com/codex/app/review.md |
+| Resume rules (`claude --resume <id>`) and a Program Resume Protocol (OSC 7577) | Rex | https://www.superlogical.com/rex/docs/customize/resume-rules , https://www.superlogical.com/rex/docs/build/program-resume |
+| `claude agents --json`, per-session state files, notification hook types for needing input and completing | Claude Code | https://code.claude.com/docs/en/agent-view.md |
+| A worktree per agent with setup scripts; per-turn checkpoints; a checks tab | Conductor | https://www.conductor.build/llms-full.txt |
+| Notifications only when the terminal is unfocused, by default (so focus reports matter) | Codex CLI | https://developers.openai.com/codex/config-reference.md |

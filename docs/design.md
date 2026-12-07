@@ -2182,6 +2182,102 @@ the host's whole-bus feed, shipped the same morning. Nothing waits; all four
 slices are built (2026-11-09). What remains is the founder's check in a window
 (§10 M5 status) and, later, the daemon front end on atrium's timetable.
 
+### 8.7d What agent CLIs expect of a terminal, and what fwterm lacks (proposal, 2026-12-06)
+
+*Proposal. The founder asked for "what could be done" to make foldwave the
+best terminal for agentic and futuristic work, and said to write it up and
+begin (2026-12-06). [`philosophy.md`](philosophy.md) already covers
+speed and efficiency, so this section covers what it does not: the protocols
+agent CLIs rely on, an agent layer that works without atrium, and the
+workspace basics fwterm is missing. The field this is judged against is in
+[prior-art](prior-art.md#the-field-on-2026-12-06).*
+
+**The audit (2026-12-06, read from the code; nothing here measured).** fwterm
+builds on `ansi` 0.4.1 and `vterm` 0.5.6. vterm's `osc()` keeps OSC 0, 2 and
+9 and drops every other OSC (`vterm-rs/src/term.rs:287-303`). Its `csi()`
+ignores every `>`, `<` and `=` sequence, and every `?` sequence other than
+`h`/`l` (`term.rs:676-688`). DCS and APC strings are dropped. The only
+queries answered are DA1 and the cursor position (`fwbench::terminal::Watcher`,
+used by the pane reader, `main.rs:3665-3678`).
+
+| Area | Status | What is missing |
+| --- | --- | --- |
+| Keys | **broken for agent CLIs** | `key_bytes` (`main.rs:787-802`) has no modified forms, so Shift+Enter sends what Enter sends, and Ctrl/Shift/Alt+arrows send what the plain arrows send. F1-F12 are not sent at all. Alt+letter sends nothing (the window drops `WM_SYSCHAR`). No kitty keyboard protocol |
+| Feature queries | no | DA2, XTVERSION, XTGETTCAP, DECRQM and OSC 10/11/12 get no reply. A program cannot learn that fwterm supports synchronized output (it does) or whether the background is dark |
+| OSC 8 links, URL click | no | Dropped. `ansi`'s `Cell` carries only a character and a style |
+| OSC 52 clipboard | no | Dropped |
+| OSC 7 cwd | no | Dropped. A split starts in the shell's home, not where the pane was |
+| Focus reports (?1004) | no | The window layer has no focus event |
+| OSC 7501 program status | no | Dropped. See below |
+| OSC 133 | partial | A, B, C, D and D's exit code are read. `aid=`, `cl=` and click events are not |
+| OSC 9, 9;4, titles and the title stack | yes | Built in §8.7c slice 2 |
+| Synchronized output (2026), bracketed paste, alternate screen, SGR mouse | yes | 2026 is not reported to DECRQM. Only the left button and the wheel are reported to programs, and motion without a button is not |
+| Graphics (kitty, sixel, iTerm2), grapheme clusters, colour emoji, cursor shapes, styled and coloured underlines, colon-form truecolor | no | Zero-width joiners and VS16 are dropped (`term.rs:551-560`). Emoji draw as grey coverage |
+
+**OSC 7501 is the single most valuable addition.** Claude Code's terminal
+page (re-read 2026-12-06) says that a terminal implementing the Program Status
+Protocol "can show whether each interactive Claude Code session is working,
+waiting on you, or done", that there is "nothing to turn on in Claude Code",
+and that it needs v2.1.295 or later
+(https://code.claude.com/docs/en/terminal-config.md). The same page says
+Claude Code sends a desktop notification only to Ghostty, kitty and iTerm2
+and "nothing" to other terminals by default, so without 7501 fwterm learns
+nothing from a Claude Code pane unless an atrium runs it. With 7501 the
+strip's agent glyphs, the ribbon and Ctrl+Shift+J (§8.7) work for every
+Claude Code pane and any other program that speaks the protocol. Atrium's
+bus stays the richer source where it exists.
+
+**Proposed work, in order.** Each item is its own slice with its own tests,
+and each is checked in a window before it is called done.
+
+| # | Slice | Touches | Done when |
+| --- | --- | --- | --- |
+| W1 | **Keys an agent CLI can read.** Modified arrows, Home/End/PgUp/PgDn and F1-F12 in xterm's form (`CSI 1;<mod>A`, `CSI 15;<mod>~`); Alt+key as ESC plus the key; the kitty keyboard protocol (flags pushed, popped, set and queried per screen; the disambiguate flag at least, so Shift+Enter is `CSI 13;2u`); a pure `keys` module that encodes, unit-tested against kitty's tables | fwrender (Alt characters and modifier state per event), vterm (the flag stack, carried over the wire for pane hosts), fwterm | Claude Code inserts a newline on Shift+Enter in a pane on Windows and on Linux; vim and a shell still get what they got before for the unmodified keys |
+| W2 | **Answer the probes.** DA2, XTVERSION (`fwterm <version>`), DECRQM for the modes vterm keeps (2026 among them), OSC 10/11/12 queries from the theme, the kitty `CSI ? u` query, the 7501 `?` query | the reply path the pane reader already has; vterm for mode state | each query, sent from inside a pane, gets the documented reply (a test per query, and a probe script in a window) |
+| W3 | **OSC 7501 into the agent layer.** Each pane's last status (idle, working, done, blocked with its kind and message, error) becomes an agent glyph and, for blocked, done and error, an ask; a status ends when its process exits or at the next OSC 133 A, as the specification says | vterm (`Notice::Status`), wire, `agents.rs`, the strip | a real Claude Code ≥ 2.1.295 in a pane shows working, then waiting on you, then done, without atrium |
+| W4 | **Links, clipboard, cwd, focus.** OSC 8 per cell and plain URL matching, opened with Ctrl+click; OSC 52 set (query refused by default, since it would hand the clipboard to any program); OSC 7, with new splits starting in the pane's directory; focus reports | ansi (a link id per cell), vterm, fwrender (a focus event), fwterm | each checked in a window, and the hidden-pane and pane-host paths carry the new state |
+
+**ConPTY is transparent to all of this (probed 2026-12-06).** OpenConsole sits
+between fwterm and every Windows program, so a probe checked what the bundled
+package (1.24.260710001, through its `conpty.dll`) does with each piece. A
+pseudoconsole was opened with `nativelite-pty`, the probe answered OpenConsole's
+DA1 and cursor queries, and `node` (24.13.0) was the program. On output, every
+sequence came through byte for byte, in order: `OSC 7501;?` and
+`OSC 7501;working`, OSC 8, OSC 52, OSC 7, `CSI > 1 u`, `CSI ? u`, `CSI > c`,
+`CSI > q`, `CSI ? 2026 $ p` and `OSC 11;?`. On input, a Node program in raw
+mode received exactly what was written: `CSI 13;2u`, `ESC CR`,
+`CSI 27;2;13~`, `CSI 1;2A` and `ESC x` all arrived unchanged. A
+win32-input-mode Shift+Enter (`CSI 13;28;13;1;16;1_`, which OpenConsole asks
+for with `?9001h`) arrived as a plain `\r`, the same as Enter, so that route
+does not help Node programs. So fwterm encodes keys and answers queries in plain
+VT, the same way on Windows as on Linux, and the bundled ConPTY needs no
+upgrade for W1 to W4. One question is left for W2: whether a reply fwterm
+writes reaches a program that is reading it as a reply, rather than as typed
+input. It arrives as typed input, and that is how every terminal on Windows
+answers.
+
+**After W1-W4 (proposals, not ordered).**
+- *An unread queue.* A ring on each pane with something unread (a 7501
+  status, OSC 9, the bell) and one key for the newest, as cmux has.
+- *Claude Code's own agent list* (`claude agents --json`, per a research pass;
+  not yet read here) as a second source beside atrium's bus.
+- *`fwterm notify`*, so a hook in any agent CLI can mark its pane (the pane's
+  identity is already in its environment, §8.7c slice 1).
+- *Workspace basics.* Tabs or workspaces (§3's non-goal is "tabs-as-a-service",
+  not tabs; the founder's call), a command palette, font size keys, keys to
+  resize panes, input to several panes at once.
+- *Restoring a session.* Layout, each pane's directory and, for agent CLIs, a
+  resume command (`claude --resume <id>`); the scrollback is already on disk.
+- *What only foldwave can do.* Scrub a pane back through time from its log and
+  checkpoints; let an agent ask the terminal what failed and where (the
+  blocks and the index exist, through the control channel); send a failed
+  command's block to an agent pane the user picks (foldwave hosts the agent,
+  it does not become one, §3); review an agent's diff with comments sent back
+  to its pane; Ctrl+click a `file:line` to open it in the user's editor.
+
+**Open for the founder.** Whether tabs are in scope (§3); whether OSC 52
+queries are ever allowed; the order after W4.
+
 ### 8.8 The resource governor
 **CPU pressure is the first input, not one of many.** On an agentic machine the
 agents have already taken the CPU (§8.7b, measured). The governor's primary job
