@@ -64,7 +64,14 @@ and the wheel go to it; hold Shift to select or scroll in foldwave instead.
 
 The instrument strip under the title bar shows the agents atrium runs in the
 panes, one glyph each by pane (working, waiting on a decision, finished,
-failed), so an agent behind a zoomed pane is still present. The activity
+failed), so an agent behind a zoomed pane is still present. An agent that
+reports its own status (OSC 7501, as Claude Code does) and has stopped working
+leads the roster while its prompt cache is still warm, the one that goes cold
+soonest first, followed by the minutes it has left (`3 ◆ 4m`). A cold cache
+makes the next request write the whole conversation again at the write price.
+`cache_minutes` in the settings file sets how long a cache lives: 60 by
+default, as on a Claude Code subscription; 5 on an API key; `off` hides the
+minutes. The activity
 ribbon at each pane's right edge maps the lines the pane holds onto its rows:
 where commands started, in red where one failed, and where the view is.
 `instruments = off` and `ribbon = off` in the settings file (or the settings

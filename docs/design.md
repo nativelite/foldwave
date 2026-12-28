@@ -2396,7 +2396,8 @@ that atrium sits on top, so foldwave has to be right "if they use Atrium or
 not". Nothing below is a founder decision; the open ones are at the end.
 Facts about Claude Code, with their sources, are in
 [prior-art](prior-art.md#what-a-claude-code-session-pays-for-read-2026-12-28).
-Nothing here is measured yet, and the first step is to measure.*
+The first step is to measure; the first measurement (2026-12-27, 8
+sessions) is under the slices, and T4 is built.*
 
 **The line between the two (proposed).** foldwave owns the machine: what
 programs print, their processes, the logs, search and drawing. atrium owns the
@@ -2466,13 +2467,31 @@ be covered. And a user's own prefix, if set, must be kept.
 
 | # | Slice | Done when |
 | --- | --- | --- |
-| T1 | **Measure (E17).** *Tool built 2026-12-28*: [`tools/session_tokens.py`](../tools/session_tokens.py), run with `python dev.py tokens`. It reads the session files Claude Code already keeps, on the user's machine, sends nothing anywhere, and prints totals only, never content | E17 is answered from the founder's sessions (**not yet run on them**) |
+| T1 | **Measure (E17).** *Tool built 2026-12-28*: [`tools/session_tokens.py`](../tools/session_tokens.py), run with `python dev.py tokens`. It reads the session files Claude Code already keeps, on the user's machine, sends nothing anywhere, and prints totals only, never content | E17 is answered from the founder's sessions (**first run 2026-12-27**, on 8 sessions of the 30 asked for, so provisional; below) |
 | T2 | **Record.** The prefix program writes each command's full output, exit code and time to the pane's log as a block, and passes everything through byte for byte. `fwterm output` gives it back: the last failure, a range of lines, or the lines matching a pattern | an agent gets the cut middle of a failing test run without running it again; output, exit code and signals are identical with and without it |
 | T3 | **Shorten, as its own switch.** Past a size, the agent gets the lines that matter (failures, errors, the end), what was left out, and the command that shows it. Nothing is lost, since T2 has it all | E18 passes |
-| T4 | **Going cold.** The strip orders waiting agents by who goes cold first. foldwave knows how long each has waited (OSC 7501); the cache lifetime depends on the plan, so it is a setting | the order is right for a replayed set of statuses |
+| T4 | **Going cold.** The strip orders waiting agents by who goes cold first. foldwave knows how long each has waited (OSC 7501); the cache lifetime depends on the plan, so it is a setting. *Built 2026-12-27*: [`cold.rs`](../crates/fwterm/src/cold.rs). A pane's clock starts when its program leaves `working` and stops when it works again; a program never seen working gets none. Waiting panes with a warm cache lead the AGENTS roster, soonest cold first, each followed by its minutes (`3 ◆ 4m`, `<1m` in red); the rest follow in pane order. `cache_minutes` in the settings file, 60 by default (a Claude Code subscription), `off` to hide it | the order is right for a replayed set of statuses (**met**: `cold::tests`, and a real window with `cache_minutes = 2` traced `1m`, `<1m`, then no minutes) |
 | T5 | **Blocked minutes.** Per day, how long agents waited on the human, from the same statuses | the number is in the strip or the scorecard ([philosophy §7](philosophy.md#7-the-scorecard)) |
 
 T4 and T5 need neither the prefix nor T1, and can be built at any time.
+
+**E17, first run (2026-12-27, `python dev.py tokens`).** 8 sessions (2 under
+5 requests left out), 3,137 requests, 2,321 commands; 2.35 characters a token,
+measured (n=313). On all sessions together:
+
+| Measure | All | Median session | p90 | Threshold | Met |
+| --- | --- | --- | --- | --- | --- |
+| Commands run again to see more (T2) | 1.6 % to 1.7 % | 1.4 % to 2.0 % | 10.5 % | 5 % | no |
+| Command output, of everything sent (T3) | 17.1 % | 17.6 % | 24.5 % | 25 % | no |
+| Context written again after going cold | 12.3 % of all spending | | | | |
+
+The cold writes were 15 waits for a message, none after a long command or a
+permission prompt. Read: with 8 of 30 sessions nothing is decided, but both
+T2 and T3 are well under their lines, even the p90 of T3, while going cold is
+the largest cost the tool sees. So T4 went ahead of T2 and T3 (§11 row 26).
+Only 11 session files were on the machine across 26 project folders: Claude
+Code's 30-day deletion keeps the sample small, so 30 sessions may take
+keeping them longer (`cleanupPeriodDays`), which is the founder's call.
 
 **The experiments.** Numbering continues from
 [philosophy §6](philosophy.md#6-research-programme).
@@ -2514,7 +2533,9 @@ anything else.
   offered once.
 - Whether the line above is the right one, in particular that cost and context
   stay atrium's and foldwave only shows them.
-- Whether T4 and T5 go ahead of §8.7d's W4.
+- ~~Whether T4 and T5 go ahead of §8.7d's W4.~~ Decided: T4 first (§11
+  row 26).
+- Whether to keep Claude Code's sessions past 30 days, so E17 reaches 30.
 - Agents other than Claude Code: whether they have an equivalent to the prefix
   has not been looked at. `fwterm run -- <command>` would work in any of them,
   if the agent is told to use it.
@@ -3402,6 +3423,7 @@ Founder answers of 2026-09-15.
 | 23 | Direction after M5 | **Founder decision (2026-11-16): the direction in [`philosophy.md`](philosophy.md) stands**: with the §4 targets met, speed and efficiency are pursued at the photon (key-to-photon latency), in the footprint (fast-core time, memory, disk, energy, wakeups) and across the session (what the panes' programs cost), by removing work before speeding it up | The founder's correction, recorded with it: foldwave is about speed and efficiency and "the ability to push beyond", as the fold engine it is named for does; the targets are a floor. Experiments E7 to E16 are proposals, each kept or dropped by its own measurement; the decisions still open are in philosophy §8 (report or act, the default signer, a camera for E7, drawing below the display's rate, a public scorecard, a compression crate, `libwayland-client`, targets beyond §4) |
 | 24 | The first Unix | **Founder decision (2026-11-16): Linux first** | It reuses the Vulkan renderer and has the strongest per-pane controls (a cgroup per pane, pressure-stall information; [`compute.md`](compute.md)). First step, **built 2026-11-16**: `resmon`'s Linux backend ([`sys/linux.rs`](../crates/resmon/src/sys/linux.rs)), which the governor and the measurement harness stand on. Processes with their parents, CPU time, memory and I/O from `/proc`; machine load and memory; which CPUs are fast or efficient (`cpu_capacity`, else the `cpu_core` and `cpu_atom` lists), written as the records `cpu::topology` already parses; thread placement (`sched_setaffinity`); volumes and their mount points (`statvfs`, `mountinfo`), a fixed volume being a writable block device on a disk that cannot be removed; a child's CPU clock named by id and start time; and `resmon::pressure`, Linux's pressure-stall information for CPU, memory and I/O, a governor input Windows has no counterpart for (§8.8). No privilege, no library beyond libc through our own `extern` block; 64-bit x86 and ARM. Checked on Linux 6.18 in a 4-CPU container: 74 unit tests (17 new) pass five runs in a row, `resmon 2` attributes the machine, and the crate still type-checks for Windows (`x86_64-pc-windows-gnu`). **Not checked:** a hybrid CPU (the container's are one kind) and a machine with real disks (`volume::fixed` listed none there). **The whole workspace was built on Linux the same day** (§8.9, "Linux: the first build and the first numbers"): every crate but `fwterm` builds and passes its tests, and `fwbench` gave the first Linux measurements. **A known gap:** `job::KillOnClose` on Linux ends its processes and their process groups when dropped, not when its holder is killed; that needs the pane's program started in a cgroup or with a parent-death signal, which belongs to the spawn in `pty-rs` ([`compute.md`](compute.md), "A job per pane"). macOS needs a Metal renderer (§8.6) and has no date |
 | 25 | The Linux window | **Founder decision (2026-11-16): Wayland first, on nativelite's own implementations of the Wayland client library and of the keymap library, not the system's C ones** ("in C, which is a pain for vulnerabilities"): [`nativelite-wayland`](https://github.com/nativelite/wayland-rs) and [`nativelite-xkb`](https://github.com/nativelite/xkb-rs), std only, MIT, being published; fwrender depends on them by version and path like every org crate, on Linux only. **Wired in the same day**: `fwrender::wl` speaks Wayland and reads keymaps through them, and no system library is loaded for the window (§8.9, "The Wayland window, and fwterm on Linux"). The cost, known when it was decided: Vulkan's own Wayland surface needs the C library's `wl_display`, so a Linux window is drawn by the CPU renderer until Vulkan images are handed to the compositor as dmabufs. This replaced, hours later, the day's first ruling: ~~`libwayland-client` loaded at run time, on the footing of `vulkan-1.dll` on Windows~~ | Wayland is what the main Linux desktops now run; X11 is a later, optional backend. The first cut was built on the system library and checked (a Vulkan swapchain on the window included) before the libraries were ready; `wl/sys.rs`, its binding, was removed when they were. Open from it: a first run of the dmabuf path on a GPU (built 2026-11-18, the Vulkan export unrun); where fwterm's folder lives on Linux (`~/.local/share/foldwave` as built); ~~a title bar on GNOME~~ (built 2026-12-06, our own in the grid, §8.9) |
+| 26 | Going cold before W4 | **Founder decision (2026-12-27): T4 (§8.7e) goes ahead of §8.7d's W4**, on the first E17 run: going cold was 12.3 % of all spending, while command output (17.1 %) and reruns (1.7 % at most) were under T3's and T2's lines | T4 built the same day (`cold.rs`). T2 and T3 stay unbuilt unless E17, at 30 sessions, says otherwise. T5 (blocked minutes) and W4 are next in either order; not decided |
 
 **Experiment E2: built-in console host vs OpenConsole (part of M0).**
 

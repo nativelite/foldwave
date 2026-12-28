@@ -28,6 +28,11 @@ pub struct Readings {
     /// 1, and each agent's status in atrium's order. Panes without agents
     /// are left out.
     pub agents: Vec<(usize, Vec<Status>)>,
+    /// The panes whose agent waits with its prompt cache still warm, soonest
+    /// cold first, with the time it has left (`cold.rs`, design §8.7e T4).
+    /// Their agents lead the roster in this order, each followed by its
+    /// minutes; the rest follow in pane order.
+    pub warm: Vec<(usize, std::time::Duration)>,
     /// Decisions agents in the panes are waiting on.
     pub decisions: usize,
     /// The newest thing not yet looked at (a decision, an agent finished or
@@ -111,7 +116,18 @@ pub fn segments(r: &Readings) -> Vec<(String, Kind)> {
     if !r.agents.is_empty() {
         out.push(("  ·  ".into(), Kind::Label));
         out.push(("AGENTS ".into(), Kind::Label));
-        for (i, (pane, agents)) in r.agents.iter().enumerate() {
+        // The waiting agents that go cold soonest first, with the minutes
+        // they have left; then the rest, in pane order.
+        let warm = r.warm.iter().filter_map(|&(pane, left)| {
+            let (_, agents) = r.agents.iter().find(|(p, _)| *p == pane)?;
+            Some((pane, agents, Some(left)))
+        });
+        let rest = r
+            .agents
+            .iter()
+            .filter(|(p, _)| !r.warm.iter().any(|(w, _)| w == p))
+            .map(|(pane, agents)| (*pane, agents, None));
+        for (i, (pane, agents, left)) in warm.chain(rest).enumerate() {
             if i > 0 {
                 out.push(("  ".into(), Kind::Label));
             }
@@ -119,6 +135,14 @@ pub fn segments(r: &Readings) -> Vec<(String, Kind)> {
             for &s in agents {
                 let (ch, kind) = glyph(s);
                 out.push((ch.to_string(), kind));
+            }
+            if let Some(left) = left {
+                let kind = if left.as_secs() < 60 {
+                    Kind::Bad
+                } else {
+                    Kind::Label
+                };
+                out.push((format!(" {}", crate::cold::minutes(left)), kind));
             }
         }
     }
@@ -255,6 +279,7 @@ mod tests {
             index: "CPU",
             hosts: Some((16, 16)),
             agents: Vec::new(),
+            warm: Vec::new(),
             decisions: 0,
             ask: None,
             title: None,
@@ -286,6 +311,7 @@ mod tests {
             index: "OFF",
             hosts: None,
             agents: Vec::new(),
+            warm: Vec::new(),
             decisions: 0,
             ask: None,
             title: None,
@@ -306,6 +332,7 @@ mod tests {
                 (1, vec![Status::Running, Status::Running, Status::Waiting]),
                 (3, vec![Status::Finished, Status::Failed]),
             ],
+            warm: Vec::new(),
             decisions: 1,
             ask: None,
             title: None,
@@ -342,6 +369,49 @@ mod tests {
     }
 
     #[test]
+    fn waiting_agents_lead_the_roster_soonest_cold_first_with_their_minutes() {
+        use std::time::Duration;
+        let r = Readings {
+            panes: 4,
+            focus: 1,
+            cpu: None,
+            log: None,
+            index: "OFF",
+            hosts: None,
+            agents: vec![
+                (1, vec![Status::Running]),
+                (2, vec![Status::Finished]),
+                (3, vec![Status::Waiting]),
+                (4, vec![Status::Idle]),
+            ],
+            warm: vec![
+                (3, Duration::from_secs(45)),
+                (2, Duration::from_secs(52 * 60 + 30)),
+            ],
+            decisions: 0,
+            ask: None,
+            title: None,
+        };
+        assert_eq!(
+            text(&r),
+            " PANES 04  ·  FOCUS 1  ·  CPU —  ·  INDEX OFF  ·  AGENTS 3 \u{25C6} <1m  2 \u{2713} 52m  1 \u{25CF}  4 \u{25CF}"
+        );
+        let segs = segments(&r);
+        assert!(
+            segs.contains(&(" <1m".into(), Kind::Bad)),
+            "the last minute is red"
+        );
+        assert!(segs.contains(&(" 52m".into(), Kind::Label)));
+        // A warm pane the roster does not hold is left out, and with none
+        // warm the roster is in pane order, as before.
+        let none = Readings {
+            warm: vec![(9, Duration::from_secs(600))],
+            ..r.clone()
+        };
+        assert!(text(&none).ends_with("AGENTS 1 \u{25CF}  2 \u{2713}  3 \u{25C6}  4 \u{25CF}"));
+    }
+
+    #[test]
     fn decisions_waiting_show_their_count_and_the_newest_unseen() {
         let r = Readings {
             panes: 2,
@@ -351,6 +421,7 @@ mod tests {
             index: "OFF",
             hosts: None,
             agents: Vec::new(),
+            warm: Vec::new(),
             decisions: 2,
             ask: Some("dev_1: deploy: merge?".into()),
             title: None,
@@ -404,6 +475,7 @@ mod tests {
             index: "OFF",
             hosts: None,
             agents: Vec::new(),
+            warm: Vec::new(),
             decisions: 1,
             ask: Some("dev_1: deploy: merge this very long branch name now?".into()),
             title: None,
@@ -456,6 +528,7 @@ mod tests {
             index: "OFF",
             hosts: None,
             agents: Vec::new(),
+            warm: Vec::new(),
             decisions: 0,
             ask: None,
             title: None,

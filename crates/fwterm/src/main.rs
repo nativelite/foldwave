@@ -44,6 +44,8 @@ mod altscreen;
 mod attention;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod blocks;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod cold;
 mod ctl;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod emu;
@@ -125,6 +127,7 @@ mod app {
     use crate::agents;
     use crate::altscreen;
     use crate::blocks;
+    use crate::cold;
     use crate::emu::Emu;
     use crate::fold;
     use crate::help;
@@ -228,6 +231,9 @@ options:
   under the title bar; ribbon = off hides the activity ribbon at each
   pane's right edge, which maps the lines the pane holds onto its rows:
   where commands started, in red where one failed, and where the view is;
+  cache_minutes = 60 (the default; 5 on an API key; off) is how long an
+  agent's prompt cache lives: a waiting agent leads the strip's roster
+  with the minutes before it goes cold, the soonest first;
   notify = bar (the default) shows a program's notification, OSC 9, in the
   bar for a few seconds, windows also raises a Windows notification, off
   shows neither. A bell flashes the pane's brackets and the taskbar
@@ -2709,6 +2715,11 @@ keys:
         /// when the pane last had the focus): a blocked, done or failed
         /// status newer than this is an ask (design §8.7d, W3).
         status_seen: u64,
+        /// When the program stopped working, for how long its prompt cache
+        /// stays warm (design §8.7e, T4), and the `Shared::status_seq` it
+        /// last followed.
+        warmth: cold::Warmth,
+        warmth_seq: u64,
         /// Claude Code's teams (§8.7c, slice 4): the pane that spawned this
         /// one over the channel, the role it was given, its token, and the
         /// program it runs (a restarted host runs it again).
@@ -4131,6 +4142,8 @@ keys:
                     restarts: Vec::new(),
                     attention: attention::Attention::default(),
                     status_seen: 0,
+                    warmth: cold::Warmth::default(),
+                    warmth_seq: 0,
                     parent: how.parent,
                     role: how.role.clone(),
                     token: token.clone(),
@@ -4170,6 +4183,8 @@ keys:
                 restarts: Vec::new(),
                 attention: attention::Attention::default(),
                 status_seen: 0,
+                warmth: cold::Warmth::default(),
+                warmth_seq: 0,
                 parent: how.parent,
                 role: how.role.clone(),
                 token: token.clone(),
@@ -5322,6 +5337,8 @@ keys:
         // (design §11 row 14; `paste_warning = off` in the settings file
         // pastes at once).
         let mut paste_warning = settings().1.paste_warning.unwrap_or(true);
+        // How long an agent's prompt cache lives (`cache_minutes`; T4).
+        let mut cache_life = cold::life(settings().1.cache_minutes);
         // The settings sheet, while open (Ctrl+,).
         let mut sheet: Option<settings_ui::Form> = None;
         // The help sheet (F1, or ? HELP in the strip); never open with the
@@ -5922,6 +5939,7 @@ keys:
                                 }
                             }
                             paste_warning = conf.paste_warning.unwrap_or(true);
+                            cache_life = cold::life(conf.cache_minutes);
                             (notify_bar, notify_windows) =
                                 attention::notify_mode(conf.notify.as_deref());
                             let rows = usize::from(conf.instruments.unwrap_or(true));
@@ -7134,6 +7152,17 @@ keys:
                 .iter()
                 .map(|p| p.shared.status_seq.load(Ordering::Acquire))
                 .sum();
+            // Each pane's clock follows its status as it changes (T4): one
+            // atomic load a pane, checked per pane, since a closed pane can
+            // leave the sum above unchanged while another's status moved.
+            for p in panes.iter_mut() {
+                let seq = p.shared.status_seq.load(Ordering::Acquire);
+                if seq != p.warmth_seq {
+                    p.warmth_seq = seq;
+                    let state = p.shared.status.lock().unwrap().as_ref().map(|s| s.state);
+                    p.warmth.on(state, Instant::now());
+                }
+            }
             if strip_rows > 0
                 && (relayout || Instant::now() >= strip_next || statuses != strip_statuses)
             {
@@ -7196,6 +7225,11 @@ keys:
                             .chain(status_agents)
                             .collect::<Vec<_>>(),
                         &panes,
+                    ),
+                    warm: cold::order(
+                        panes.iter().enumerate().map(|(i, p)| (i + 1, p.warmth)),
+                        Instant::now(),
+                        cache_life,
                     ),
                     decisions: report
                         .asks

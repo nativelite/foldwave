@@ -78,6 +78,10 @@ pub struct Settings {
     /// `ribbon = off` hides the activity ribbon at each pane's right edge
     /// (on by default).
     pub ribbon: Option<bool>,
+    /// `cache_minutes = <1 to 1440>|off`: how long an agent's prompt cache
+    /// lives, for the strip's minutes before a waiting agent goes cold
+    /// (`cold.rs`, design §8.7e T4); `off` is `Some(0)`. An hour by default.
+    pub cache_minutes: Option<u64>,
     /// `fold = off`: no fold while a pane's program has yet to speak
     /// (`splash.rs`; on by default).
     pub fold: Option<bool>,
@@ -123,6 +127,15 @@ pub fn parse_settings(text: &str) -> Settings {
             "paste_warning" => s.paste_warning = on_off(v),
             "instruments" => s.instruments = on_off(v),
             "ribbon" => s.ribbon = on_off(v),
+            "cache_minutes" => {
+                s.cache_minutes = match v {
+                    "off" => Some(0),
+                    _ => v
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|m| (1..=crate::cold::MAX_MINUTES).contains(m)),
+                }
+            }
             "fold" => s.fold = on_off(v),
             "notify" if ["bar", "windows", "off"].contains(&v) => s.notify = Some(v.to_string()),
             "font" if !v.is_empty() => s.font = Some(v.to_string()),
@@ -571,6 +584,14 @@ mod tests {
         assert_eq!(parse_settings("").instruments, None);
         assert_eq!(parse_settings("ribbon = off\n").ribbon, Some(false));
         assert_eq!(parse_settings("").ribbon, None);
+        assert_eq!(parse_settings("cache_minutes = 5\n").cache_minutes, Some(5));
+        assert_eq!(
+            parse_settings("cache_minutes = off\n").cache_minutes,
+            Some(0)
+        );
+        assert_eq!(parse_settings("cache_minutes = 0\n").cache_minutes, None);
+        assert_eq!(parse_settings("cache_minutes = 1441\n").cache_minutes, None);
+        assert_eq!(parse_settings("").cache_minutes, None);
         assert_eq!(parse_settings("fold = off\n").fold, Some(false));
         assert_eq!(parse_settings("").fold, None);
         assert_eq!(
