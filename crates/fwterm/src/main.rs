@@ -3114,10 +3114,46 @@ keys:
             })
         }
 
+        /// The link a program put under `at` itself (OSC 8, W4b), if it is
+        /// a web link: what Ctrl+click opens before any URL in the text.
+        fn osc8_at(&self, at: Point) -> Option<String> {
+            let web = |u: &str| u.starts_with("https://") || u.starts_with("http://");
+            let in_spans = |spans: &[ansi::LinkSpan]| {
+                spans
+                    .iter()
+                    .find(|l| (l.start as usize) <= at.col && at.col < l.end as usize)
+                    .map(|l| l.id)
+            };
+            let uri = match &self.deep {
+                Some(d) => {
+                    let s = d.term.screen();
+                    let row = usize::try_from(at.line).ok().filter(|&r| r < s.rows())?;
+                    s.link_uri(s.link_at(row, at.col))?.to_string()
+                }
+                None => {
+                    let term = self.shared.term.lock().unwrap();
+                    let scrolled = term.scrolled_lines();
+                    if at.line >= scrolled {
+                        let s = term.screen();
+                        let row = (at.line - scrolled) as usize;
+                        s.link_uri(s.link_at(row, at.col))?.to_string()
+                    } else {
+                        let h = term.scrollback();
+                        let age = (scrolled - 1 - at.line) as usize;
+                        h.link_uri(in_spans(h.history_links(age))?)?.to_string()
+                    }
+                }
+            };
+            web(&uri).then_some(uri)
+        }
+
         /// The web link under `at`, if any (`links.rs`, design §8.7d W4):
         /// its row with up to `links::MAX_ROWS` - 1 rows on either side, so
         /// a link wrapped across rows is whole.
         fn link_at(&self, at: Point) -> Option<String> {
+            if let Some(uri) = self.osc8_at(at) {
+                return Some(uri);
+            }
             let span = links::MAX_ROWS as u64 - 1;
             let from = at.line.saturating_sub(span);
             let chars = |cells: Vec<(char, bool)>| -> Vec<char> {

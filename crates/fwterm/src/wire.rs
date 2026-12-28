@@ -125,9 +125,23 @@ pub struct Update {
     pub wrapped: Vec<bool>,
     /// Rows that changed, with their cells.
     pub rows: Vec<(u16, Vec<Cell>)>,
+    /// Rows whose links (OSC 8) changed, with all of each row's links:
+    /// columns `start..end` and the URI (design §8.7d, W4b).
+    pub links: Vec<(u16, RowLinks)>,
     pub cursor: (u16, u16),
     /// The screen's size, so a resize is seen with its first rows.
     pub size: (u16, u16),
+}
+
+/// One row's links as they cross the wire: `(start, end, URI)`, sorted.
+pub type RowLinks = Vec<(u16, u16, String)>;
+
+/// Row `r`'s links, by URI; empty (no allocation) for a row without any.
+fn links_of(s: &Screen, r: usize) -> RowLinks {
+    s.row_links(r)
+        .iter()
+        .filter_map(|l| Some((l.start, l.end, s.link_uri(l.id)?.to_string())))
+        .collect()
 }
 
 /// Works out updates from the host's emulator.
@@ -143,6 +157,8 @@ pub struct Update {
 pub struct Sender {
     /// Row `r` as the mirror shows it: exactly `cols` cells each.
     sent: Vec<Vec<Cell>>,
+    /// Row `r`'s links as the mirror has them.
+    sent_links: Vec<RowLinks>,
     wrapped: Vec<bool>,
     scrolled: u64,
     held: u64,
@@ -174,11 +190,16 @@ impl Sender {
         let blank = Cell::default();
         if resized || first {
             self.sent = (0..rows).map(|_| vec![blank; cols]).collect();
+            self.sent_links = vec![Vec::new(); rows];
         } else if !alt && scrolled > 0 {
             let k = (scrolled as usize).min(rows);
             self.sent.rotate_left(k);
             for row in &mut self.sent[rows - k..] {
                 row.fill(blank);
+            }
+            self.sent_links.rotate_left(k);
+            for links in &mut self.sent_links[rows - k..] {
+                links.clear();
             }
         }
         // The other screen on the mirror may hold anything: send every row.
@@ -197,6 +218,21 @@ impl Sender {
             sent[n..].fill(fill);
             changed.push((r as u16, sent.clone()));
         }
+        // Links, compared by URI: a row without any, here and as sent,
+        // costs two emptiness checks.
+        let mut links = Vec::new();
+        for (r, sent) in self.sent_links.iter_mut().enumerate() {
+            if screen.row_links(r).is_empty() && sent.is_empty() && !force {
+                continue;
+            }
+            let now = links_of(screen, r);
+            // After a switch the mirror's other screen may hold old links,
+            // so even an empty row goes; a fresh mirror holds none.
+            if now != *sent || (force && (switched || !now.is_empty())) {
+                links.push((r as u16, now.clone()));
+                *sent = now;
+            }
+        }
         let c = screen.cursor();
         let cursor = (c.row as u16, c.col as u16);
         let modes = (
@@ -211,6 +247,7 @@ impl Sender {
             wrapped_same = (0..rows).all(|r| self.wrapped[r] == screen.row_wrapped(r));
         }
         if changed.is_empty()
+            && links.is_empty()
             && scrolled == 0
             && !resized
             && !switched
@@ -244,6 +281,7 @@ impl Sender {
             spoken: false,
             wrapped: self.wrapped.clone(),
             rows: changed,
+            links,
             cursor,
             size: (rows as u16, cols as u16),
         })
@@ -348,6 +386,17 @@ impl Mirror {
             if r < rows {
                 padded(cells, cols, &mut row);
                 screen.copy_cells(r, 0, &row);
+            }
+        }
+        for (r, spans) in &u.links {
+            let r = *r as usize;
+            if r < rows {
+                screen.link_cells(r, 0, cols, 0);
+                for (start, end, uri) in spans {
+                    let id = screen.intern_link(uri);
+                    let (start, end) = (*start as usize, *end as usize);
+                    screen.link_cells(r, start, end.saturating_sub(start), id);
+                }
             }
         }
         for r in 0..rows {
@@ -617,6 +666,18 @@ impl FromHost {
                     b.push(byte);
                 }
                 b.extend_from_slice(&u.held.to_le_bytes());
+                // Links: rows, then each row's spans with their URIs.
+                b.extend_from_slice(&(u.links.len() as u16).to_le_bytes());
+                for (r, spans) in &u.links {
+                    b.extend_from_slice(&r.to_le_bytes());
+                    b.extend_from_slice(&(spans.len() as u16).to_le_bytes());
+                    for (start, end, uri) in spans {
+                        b.extend_from_slice(&start.to_le_bytes());
+                        b.extend_from_slice(&end.to_le_bytes());
+                        b.extend_from_slice(&(uri.len() as u16).to_le_bytes());
+                        b.extend_from_slice(uri.as_bytes());
+                    }
+                }
                 T_UPDATE
             }
             FromHost::Mark { kind, line, exit } => {
@@ -744,6 +805,17 @@ impl FromHost {
                     }
                 }
                 let held = b.u64()?;
+                let mut links = Vec::new();
+                for _ in 0..b.u16()? {
+                    let r = b.u16()?;
+                    let mut spans = Vec::new();
+                    for _ in 0..b.u16()? {
+                        let (start, end, len) = (b.u16()?, b.u16()?, b.u16()? as usize);
+                        let uri = std::str::from_utf8(b.take(len)?).map_err(|_| bad())?;
+                        spans.push((start, end, uri.to_string()));
+                    }
+                    links.push((r, spans));
+                }
                 FromHost::Update(Update {
                     scrolled,
                     held,
@@ -760,6 +832,7 @@ impl FromHost {
                     spoken: flags & 64 != 0,
                     wrapped,
                     rows,
+                    links,
                     cursor,
                     size,
                 })
@@ -1110,6 +1183,45 @@ mod tests {
     }
 
     #[test]
+    fn a_programs_links_reach_the_mirror_and_leave_it() {
+        let mut term = vterm::Term::with_history(4, 30, 100);
+        let (mut sender, mut mirror) = (Sender::default(), Mirror::new(4, 30));
+        let uri = |m: &Mirror, r: usize, c: usize| {
+            let s = m.screen();
+            s.link_uri(s.link_at(r, c)).map(str::to_string)
+        };
+        term.feed(b"go \x1b]8;;https://a.example/\x1b\\here\x1b]8;;\x1b\\");
+        let u = sender.update(&term).unwrap();
+        assert_eq!(
+            u.links,
+            [(0, vec![(3, 7, "https://a.example/".to_string())])]
+        );
+        mirror.apply(&u);
+        assert_eq!(uri(&mirror, 0, 5).as_deref(), Some("https://a.example/"));
+        assert_eq!(uri(&mirror, 0, 2), None);
+        // Unchanged links are not sent again.
+        term.feed(b"\r\nmore");
+        assert!(sender.update(&term).unwrap().links.is_empty());
+        // Erased: the row goes out with no links, and the mirror drops them.
+        term.feed(b"\x1b[1;1H\x1b[2K");
+        let u = sender.update(&term).unwrap();
+        assert_eq!(u.links, [(0, vec![])]);
+        mirror.apply(&u);
+        assert_eq!(uri(&mirror, 0, 5), None);
+        // Through the wire as well.
+        term.feed(b"\x1b]8;;https://b.example/\x1b\\x\x1b]8;;\x1b\\");
+        let mut bytes = Vec::new();
+        FromHost::Update(sender.update(&term).unwrap())
+            .write(&mut bytes)
+            .unwrap();
+        let FromHost::Update(u) = FromHost::read(&mut bytes.as_slice()).unwrap() else {
+            panic!("an update");
+        };
+        mirror.apply(&u);
+        assert_eq!(uri(&mirror, 0, 0).as_deref(), Some("https://b.example/"));
+    }
+
+    #[test]
     fn messages_round_trip_and_damage_is_an_error_not_a_panic() {
         let msgs = [
             FromHost::Mark {
@@ -1222,6 +1334,7 @@ mod tests {
                     ..Cell::default()
                 }],
             )],
+            links: vec![(0, vec![(0, 1, "https://example.com/x".into())])],
             cursor: (0, 0),
             size: (1, 1),
         };

@@ -2384,6 +2384,28 @@ else. Tested: the finder's unit tests. *Not checked:* in a window (a real
 Ctrl+click opens a browser on the founder's machine, so it waits for the
 founder); no underline or hand pointer on hover yet.
 
+**W4b, built 2026-12-27: OSC 8 links, beside the cells (founder's choice:
+additive, nothing outside foldwave changes).** nativelite-ansi 0.4.2 keeps,
+per screen row, a sorted list of link spans and a table of the URIs they
+name; `Cell` and `Style` are unchanged, so atrium, fwbench and fwbisect
+build as they are (atrium checked with `cargo check`, untouched; fwbisect
+not built). A row's links move with it when it scrolls, into the history
+included; any write of cells removes the links under it. Cost
+(`feed_throughput`, median of 5, same machine): 923 -> 903 MiB/s without
+history, 407 -> 398 with a 10,000-line history, 876 -> 867 for a region
+scroll. nativelite-vterm 0.5.7 reads `OSC 8 ; params ; URI` and links what
+it prints (both cells of a wide glyph), keeps links across a resize and
+into the alternate screen, and ends a link on a bad URI. The pane-host wire
+carries each changed row's links by URI (`Update::links`), compared per row
+as last sent; the window's mirror re-links them. Ctrl+click prefers an
+OSC 8 link under the pointer, if it is `http(s)`, over W4a's URL matching.
+Tested: ansi's span and screen tests, vterm's `tests/links.rs`, and a
+sender-to-mirror test through the wire. *Limits:* links do not follow
+characters an insert or delete (ICH/DCH) moves; they are not in vterm's
+checkpoints, nor in scrollback lines the window fetches from a pane host;
+the `id=` param is not kept. *Not checked in a window:* Ctrl+click on an
+OSC 8 link (it opens a browser on the founder's machine).
+
 **W4c, built 2026-12-27: clipboard, directory, focus.** All three are read
 by fwterm's own scanner (`probes::Scanner`, beside OSC 7501), not vterm,
 whose `Notice` atrium matches exhaustively, so no engine crate changed.
