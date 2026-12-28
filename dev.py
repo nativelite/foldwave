@@ -14,6 +14,8 @@ every push.
   python dev.py guard                 # zero-dependency guard
   python dev.py docs                  # docs-only gate: links and tables
   python dev.py tables                # generated tables are up to date
+  python dev.py tools                 # tests of the Python tools
+  python dev.py tokens -- [args]      # what Claude Code sessions spend context on
   python dev.py package               # dist/foldwave-setup-<version>.exe
   python dev.py run -- [args]         # cargo run --release --bin resmon
 """
@@ -61,21 +63,32 @@ def tables() -> int:
     return run(PY, "tools/gen_boxdraw.py", "--check")
 
 
+def tools() -> int:
+    return run(PY, "-m", "unittest", "discover", "-q", "-s", "tools")
+
+
+def tokens() -> int:
+    return run(PY, "tools/session_tokens.py", *passed())
+
+
 def package() -> int:
     return run(PY, "tools/package.py")
 
 
-def run_bin() -> int:
+def passed() -> list[str]:
+    """The arguments after the command, with or without a `--` before them."""
     extra = sys.argv[2:]
-    if extra and extra[0] == "--":
-        extra = extra[1:]
-    return run("cargo", "run", "--release", "--bin", "resmon", "--", *extra)
+    return extra[1:] if extra[:1] == ["--"] else extra
+
+
+def run_bin() -> int:
+    return run("cargo", "run", "--release", "--bin", "resmon", "--", *passed())
 
 
 def check() -> int:
-    """The gate: dependency guard, docs, generated tables, formatting, then
-    the full suite."""
-    return guard() or docs() or tables() or fmt() or test()
+    """The gate: dependency guard, docs, generated tables, the Python tools,
+    formatting, then the full suite."""
+    return guard() or docs() or tables() or tools() or fmt() or test()
 
 
 COMMANDS = {
@@ -87,6 +100,8 @@ COMMANDS = {
     "guard": guard,
     "docs": docs,
     "tables": tables,
+    "tools": tools,
+    "tokens": tokens,
     "package": package,
     "run": run_bin,
 }

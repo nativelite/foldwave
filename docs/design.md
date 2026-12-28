@@ -2433,10 +2433,12 @@ kinds of waste follow. How large each one is on the founder's work is
    characters comes back as its head and tail, with no file to read the
    middle from. The likely next step is to run it again.
 3. *Going cold.* An agent left waiting past its cache lifetime has its context
-   processed again at the write price. By the published multipliers that is
-   12.5 times the cached price at a five-minute lifetime and 20 times at an
-   hour (1.25 or 2 against 0.1). So time spent blocked on the human costs
-   money as well as time.
+   processed again at the write price. By the published multipliers a write
+   costs 1.25 (five-minute lifetime) or 2 (an hour) times the input price, and
+   a cached read 0.1, 0.05 or 0.025 depending on the model. On a model that
+   reads at 0.05, going cold costs 25 or 40 times a warm request's price for
+   the same tokens. So time spent blocked on the human costs money as well as
+   time.
 4. *Finding the same thing twice*, or on a larger model than the job needs.
    This one is atrium's.
 
@@ -2464,7 +2466,7 @@ be covered. And a user's own prefix, if set, must be kept.
 
 | # | Slice | Done when |
 | --- | --- | --- |
-| T1 | **Measure (E17).** A read-only tool over the session files Claude Code already keeps, run on the user's machine. It sends nothing anywhere and prints totals only, never content | the table below is filled in from the founder's sessions |
+| T1 | **Measure (E17).** *Tool built 2026-12-28*: [`tools/session_tokens.py`](../tools/session_tokens.py), run with `python dev.py tokens`. It reads the session files Claude Code already keeps, on the user's machine, sends nothing anywhere, and prints totals only, never content | E17 is answered from the founder's sessions (**not yet run on them**) |
 | T2 | **Record.** The prefix program writes each command's full output, exit code and time to the pane's log as a block, and passes everything through byte for byte. `fwterm output` gives it back: the last failure, a range of lines, or the lines matching a pattern | an agent gets the cut middle of a failing test run without running it again; output, exit code and signals are identical with and without it |
 | T3 | **Shorten, as its own switch.** Past a size, the agent gets the lines that matter (failures, errors, the end), what was left out, and the command that shows it. Nothing is lost, since T2 has it all | E18 passes |
 | T4 | **Going cold.** The strip orders waiting agents by who goes cold first. foldwave knows how long each has waited (OSC 7501); the cache lifetime depends on the plan, so it is a setting | the order is right for a replayed set of statuses |
@@ -2477,13 +2479,25 @@ T4 and T5 need neither the prefix nor T1, and can be built at any time.
 
 | # | Hypothesis | Measure | Keep if |
 | --- | --- | --- | --- |
-| E17 | command output is a large share of what the founder's agents carry, and some of it is repeated runs | per session, over at least 30 sessions, median and p90: command output's share of all tool results, by size and by size × the requests that then carried it; failing results at the length limit, and how many were followed by the same command with no edit between; requests after a gap that wrote more cache than they read, and the tokens they wrote | T2: at least 5 % of commands are such repeats, or T3: command output is at least 25 % of what is carried. Below both, neither is built |
+| E17 | command output is a large share of what the founder's agents carry, and some of it is repeated runs | per session, over at least 30 sessions, all together and median and p90: command output's share of everything sent to the model, each result counted once per request that carried it; commands run again only to see more (the same program with another filter, or after a failure with its middle cut out, with no edit between); requests after a wait longer than the cache lifetime that wrote most of their context again, and what that cost | T2: at least 5 % of commands are such reruns. T3: command output is at least 25 % of everything sent. Below both, neither is built. Decided on all sessions together, since that is the bill |
 | E18 | shortening saves tokens without making the agent worse | the same tasks with and without T3, at least 20 of each: tokens per task, tasks finished correctly, commands run, requests for the omitted part | tokens fall at least 15 %, and correct finishes do not fall. A saving that costs correctness is dropped |
 
-The thresholds are proposals. What E17 needs was checked against one session
-file on 2026-12-28: each request's input, cache-write, cache-read and output
-tokens, a time on every message, and every tool result with its command are
-all there. The file format is Claude Code's own and can change.
+The thresholds are proposals, and E17's wording was made exact while the tool
+was built, before it had read any of the founder's sessions.
+
+How far to trust E17's numbers:
+- *Characters per token are measured*, from steps that added only command
+  output. The one session tried here gave 2.64 (n=9), well below the usual
+  rule of thumb of 4, which would have understated command output by a third.
+- *Reruns are a range.* A script run from the shell may have edited files or
+  not; the low end assumes every one did, the high end that none did. If 5 %
+  falls between the two, the answer is "unclear".
+- *A wait is not always a person.* A request after a message is told apart from
+  one after a long command or a permission prompt, but a message can also come
+  from another agent.
+- *Old sessions are gone.* Claude Code deletes them after 30 days by default.
+- *The file format is Claude Code's own* and changes between versions. Lines
+  the tool cannot read are counted in its output.
 
 **Risks.** Recording whole output keeps on disk whatever a command prints,
 secrets included; the log's size cap and deletion apply, and an agent may read

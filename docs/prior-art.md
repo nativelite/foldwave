@@ -370,9 +370,12 @@ Documentation only; none of it was tested.
 | What | Source |
 | --- | --- |
 | The full conversation is sent with every request, and each batch of tool results sends another; the history is re-read at the cached rate | https://code.claude.com/docs/en/costs.md |
-| A cache read costs 0.1 of the base input price (some models differ), a five-minute cache write 1.25 and a one-hour write 2 | https://platform.claude.com/docs/en/build-with-claude/prompt-caching.md |
+| A cache read costs 0.1 of the base input price; 0.05 on Opus 5.5 and 5.6 and Sonnet 5.5 and 5.6; 0.025 on Fable and Mythos 5.1 and 5.2. A five-minute cache write costs 1.25, a one-hour write 2, output 5 | https://platform.claude.com/docs/en/build-with-claude/prompt-caching.md |
 | The main conversation's cache lives one hour on a subscription within its plan, five minutes on an API key, a cloud provider or usage credits; subagents get five minutes; each hit resets the timer; `promptCacheTtl` changes it | https://code.claude.com/docs/en/prompt-caching.md |
 | A valid command result is inline up to about 30,000 characters, then a file path and a preview; a failing one is inline up to about 10,000, then a head-and-tail excerpt with no file path | https://code.claude.com/docs/en/tools-reference.md |
 | `CLAUDE_CODE_SHELL_PREFIX` wraps Bash tool calls, hooks, the status line and stdio MCP servers, passing the whole shell invocation as one argument; "useful for logging or auditing" | https://code.claude.com/docs/en/env-vars.md |
 | A `PreToolUse` hook can rewrite a command (`updatedInput`), and permission rules are then evaluated against the rewritten one; `PostToolUse` can replace a result (`updatedToolOutput`); `PostToolUseFailure` can only add context | https://code.claude.com/docs/en/hooks.md |
 | A permission rule for a runner that executes its arguments matches whatever follows it, so allowing `devbox run *` also allows `devbox run rm -rf .` | https://code.claude.com/docs/en/permissions.md |
+| Sessions are kept as one JSON object a line in `~/.claude/projects/<project>/<session>.jsonl` (or under `CLAUDE_CONFIG_DIR`); the format is internal and changes between versions | https://code.claude.com/docs/en/sessions.md |
+| A subagent's session is in `<session>/subagents/agent-<id>.jsonl` | https://code.claude.com/docs/en/sub-agents.md |
+| Sessions are deleted after 30 days by default (`cleanupPeriodDays`), except ones started or continued in the desktop app | https://code.claude.com/docs/en/settings-reference.md |
