@@ -240,6 +240,10 @@ or dropping it. Numbering continues from E6. Order is by expected value.
 | E15 | **Draw at the reader's rate** | a flooding pane drawn at 30–60 fps is indistinguishable in use from 150 fps and saves GPU power | GPU watts and fwterm CPU at each rate during a flood; the founder's eye on the feel, since typing keeps the full rate (the 250 ms input window already exists, design §8.8) | watts fall measurably and the founder accepts the feel |
 | E16 | **Compute where memory is shared** | on a GPU that shares the machine's memory (an integrated GPU, Apple silicon), the signature build needs no upload, so the ≥ 4 MiB batching rule and the read-back that sank the window path (§8.8a) do not apply | the vendor-neutral Vulkan compute build design §8.7a already calls for, over host memory imported with `VK_EXT_external_memory_host`, on the reference machine's Intel GPU; later the Metal no-copy equivalent | it beats the E10 CPU path in CPU-s per GiB with frames unchanged |
 
+E17 and E18, on what an agent's context is spent on, are in
+[design §8.7e](design.md#87e-tokens-as-a-resource-and-where-foldwave-ends-and-atrium-begins-proposal-2026-12-28)
+(proposal, 2026-12-28).
+
 **Table stakes, not research.** A terminal is also judged on what it accepts.
 The 2026 list is in [prior-art](prior-art.md#protocols-a-terminal-is-judged-on-in-2026):
 the kitty keyboard protocol, synchronized output (mode 2026), OSC 8 and 52,

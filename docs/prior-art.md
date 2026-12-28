@@ -360,3 +360,19 @@ that pass, unverified** until someone reads the source again.
 | `claude agents --json`, per-session state files, notification hook types for needing input and completing | Claude Code | https://code.claude.com/docs/en/agent-view.md |
 | A worktree per agent with setup scripts; per-turn checkpoints; a checks tab | Conductor | https://www.conductor.build/llms-full.txt |
 | Notifications only when the terminal is unfocused, by default (so focus reports matter) | Codex CLI | https://developers.openai.com/codex/config-reference.md |
+
+## What a Claude Code session pays for (read 2026-12-28)
+
+Read by hand on 2026-12-28 for
+[design §8.7e](design.md#87e-tokens-as-a-resource-and-where-foldwave-ends-and-atrium-begins-proposal-2026-12-28).
+Documentation only; none of it was tested.
+
+| What | Source |
+| --- | --- |
+| The full conversation is sent with every request, and each batch of tool results sends another; the history is re-read at the cached rate | https://code.claude.com/docs/en/costs.md |
+| A cache read costs 0.1 of the base input price (some models differ), a five-minute cache write 1.25 and a one-hour write 2 | https://platform.claude.com/docs/en/build-with-claude/prompt-caching.md |
+| The main conversation's cache lives one hour on a subscription within its plan, five minutes on an API key, a cloud provider or usage credits; subagents get five minutes; each hit resets the timer; `promptCacheTtl` changes it | https://code.claude.com/docs/en/prompt-caching.md |
+| A valid command result is inline up to about 30,000 characters, then a file path and a preview; a failing one is inline up to about 10,000, then a head-and-tail excerpt with no file path | https://code.claude.com/docs/en/tools-reference.md |
+| `CLAUDE_CODE_SHELL_PREFIX` wraps Bash tool calls, hooks, the status line and stdio MCP servers, passing the whole shell invocation as one argument; "useful for logging or auditing" | https://code.claude.com/docs/en/env-vars.md |
+| A `PreToolUse` hook can rewrite a command (`updatedInput`), and permission rules are then evaluated against the rewritten one; `PostToolUse` can replace a result (`updatedToolOutput`); `PostToolUseFailure` can only add context | https://code.claude.com/docs/en/hooks.md |
+| A permission rule for a runner that executes its arguments matches whatever follows it, so allowing `devbox run *` also allows `devbox run rm -rf .` | https://code.claude.com/docs/en/permissions.md |

@@ -2388,6 +2388,123 @@ allows.
 **Open for the founder.** Whether tabs are in scope (§3); whether OSC 52
 queries are ever allowed; the order after W4.
 
+### 8.7e Tokens as a resource, and where foldwave ends and atrium begins (proposal, 2026-12-28)
+
+*Proposal. The founder raised both halves (2026-12-22): that context is
+expensive and foldwave should make models and agent CLIs cheaper to use, and
+that atrium sits on top, so foldwave has to be right "if they use Atrium or
+not". Nothing below is a founder decision; the open ones are at the end.
+Facts about Claude Code, with their sources, are in
+[prior-art](prior-art.md#what-a-claude-code-session-pays-for-read-2026-12-28).
+Nothing here is measured yet, and the first step is to measure.*
+
+**The line between the two (proposed).** foldwave owns the machine: what
+programs print, their processes, the logs, search and drawing. atrium owns the
+team: roles, messages, trust, who does what, and each agent's budget. The
+test for a new feature is whether it has to know *why* an agent does
+something, or speak to one. If so, it is atrium's.
+
+| | foldwave alone | With atrium, foldwave also shows | Stays atrium's |
+| --- | --- | --- | --- |
+| Status | OSC 7501 per pane (§8.7d, W3) | atrium's own reading of each agent (§8.7c, slice 3) | acting on it: nudging, respawning |
+| Attention | bell, toast, asks, Ctrl+Shift+J | decisions from the bus | who a decision is addressed to |
+| Command output | recorded whole, searched, given back when asked for | nothing more | findings shared between agents |
+| Context and money | what the machine can see: output size, repeated runs, how long an agent has waited | context fill and cost, which atrium's mod reports | model and effort per role, budgets, when to checkpoint |
+
+Three rules follow. foldwave is complete without atrium, for any agent CLI.
+What atrium already knows is read from atrium, never worked out a second
+time. And a feature both could hold goes to the lower one, foldwave, when it
+needs only bytes and processes.
+
+One gap on atrium's side: its mod reports context fill and cost to it and its
+overview shows them, but no reply a host terminal can read was found carrying
+them (read at atrium `75b81a8`). That column needs a small, additive change
+there.
+
+**Where the tokens go.** Every request carries the whole conversation, so a
+result is paid for once when it enters and again, at the cached rate, on
+every request after it until the conversation is compacted or cleared. Four
+kinds of waste follow. How large each one is on the founder's work is
+**unknown**.
+
+1. *Output nobody needed.* A long build or test log enters the context in
+   full, up to Claude Code's inline limit.
+2. *Running it again to see the rest.* A failing command past about 10,000
+   characters comes back as its head and tail, with no file to read the
+   middle from. The likely next step is to run it again.
+3. *Going cold.* An agent left waiting past its cache lifetime has its context
+   processed again at the write price. By the published multipliers that is
+   12.5 times the cached price at a five-minute lifetime and 20 times at an
+   hour (1.25 or 2 against 0.1). So time spent blocked on the human costs
+   money as well as time.
+4. *Finding the same thing twice*, or on a larger model than the job needs.
+   This one is atrium's.
+
+**What foldwave cannot see today.** Claude Code runs its commands itself and
+draws only part of their output, so a pane's log holds what was drawn, not
+what was printed. The blocks and the index (§8.7) are whole for a shell pane
+and not for an agent's own commands. "Let an agent ask the terminal what
+failed" (§8.7d) needs that closed first.
+
+**Ways to see it.** Read from the documentation; none has been tried.
+
+| Way | Permission rules | Failing commands | Verdict |
+| --- | --- | --- | --- |
+| `CLAUDE_CODE_SHELL_PREFIX`, set in the pane's environment: Claude Code runs each shell command through a program of ours | expected to be untouched, since the command Claude wrote is not rewritten (**to be checked**) | seen whole | **proposed.** No file of the user's is edited, and it applies only inside foldwave's panes |
+| A `PreToolUse` hook that rewrites the command to `fwterm run -- …` | **broken.** Rules are matched against the rewritten command, so an allowed `cargo test` would ask again, and allowing `fwterm run *` would allow anything | seen whole | rejected |
+| A `PostToolUse` hook that replaces the result | untouched | not covered: that event is for commands that succeed, and the failure event can add a note but not replace the result | not enough alone |
+
+The prefix has costs the slice must handle. It also wraps hooks, the status
+line and stdio MCP servers, which must pass through untouched. It receives
+the whole shell invocation, not only the command. Its documentation speaks of
+Bash tool calls, so commands run through the PowerShell tool on Windows may not
+be covered. And a user's own prefix, if set, must be kept.
+
+**Proposed work, in order.** T1 decides whether T2 and T3 happen.
+
+| # | Slice | Done when |
+| --- | --- | --- |
+| T1 | **Measure (E17).** A read-only tool over the session files Claude Code already keeps, run on the user's machine. It sends nothing anywhere and prints totals only, never content | the table below is filled in from the founder's sessions |
+| T2 | **Record.** The prefix program writes each command's full output, exit code and time to the pane's log as a block, and passes everything through byte for byte. `fwterm output` gives it back: the last failure, a range of lines, or the lines matching a pattern | an agent gets the cut middle of a failing test run without running it again; output, exit code and signals are identical with and without it |
+| T3 | **Shorten, as its own switch.** Past a size, the agent gets the lines that matter (failures, errors, the end), what was left out, and the command that shows it. Nothing is lost, since T2 has it all | E18 passes |
+| T4 | **Going cold.** The strip orders waiting agents by who goes cold first. foldwave knows how long each has waited (OSC 7501); the cache lifetime depends on the plan, so it is a setting | the order is right for a replayed set of statuses |
+| T5 | **Blocked minutes.** Per day, how long agents waited on the human, from the same statuses | the number is in the strip or the scorecard ([philosophy §7](philosophy.md#7-the-scorecard)) |
+
+T4 and T5 need neither the prefix nor T1, and can be built at any time.
+
+**The experiments.** Numbering continues from
+[philosophy §6](philosophy.md#6-research-programme).
+
+| # | Hypothesis | Measure | Keep if |
+| --- | --- | --- | --- |
+| E17 | command output is a large share of what the founder's agents carry, and some of it is repeated runs | per session, over at least 30 sessions, median and p90: command output's share of all tool results, by size and by size × the requests that then carried it; failing results at the length limit, and how many were followed by the same command with no edit between; requests after a gap that wrote more cache than they read, and the tokens they wrote | T2: at least 5 % of commands are such repeats, or T3: command output is at least 25 % of what is carried. Below both, neither is built |
+| E18 | shortening saves tokens without making the agent worse | the same tasks with and without T3, at least 20 of each: tokens per task, tasks finished correctly, commands run, requests for the omitted part | tokens fall at least 15 %, and correct finishes do not fall. A saving that costs correctness is dropped |
+
+The thresholds are proposals. What E17 needs was checked against one session
+file on 2026-12-28: each request's input, cache-write, cache-read and output
+tokens, a time on every message, and every tool result with its command are
+all there. The file format is Claude Code's own and can change.
+
+**Risks.** Recording whole output keeps on disk whatever a command prints,
+secrets included; the log's size cap and deletion apply, and an agent may read
+only its own pane's output unless the user allows more. A digest can leave out
+the line that mattered, which is why T3 is separate from T2 and off until E18.
+A wrapper that breaks one command in a thousand is worse than none, so T2 is
+tested on exit codes, signals, background commands and binary output before
+anything else.
+
+**Open for the founder.**
+- Whether foldwave may sit between an agent and its commands at all. §3 says
+  we host the user's own unmodified tools; the prefix leaves the tool
+  unmodified but changes how its commands run. Suggested: off by default,
+  offered once.
+- Whether the line above is the right one, in particular that cost and context
+  stay atrium's and foldwave only shows them.
+- Whether T4 and T5 go ahead of §8.7d's W4.
+- Agents other than Claude Code: whether they have an equivalent to the prefix
+  has not been looked at. `fwterm run -- <command>` would work in any of them,
+  if the agent is told to use it.
+
 ### 8.8 The resource governor
 **CPU pressure is the first input, not one of many.** On an agentic machine the
 agents have already taken the CPU (§8.7b, measured). The governor's primary job
