@@ -1469,7 +1469,17 @@ touch, which the mirror knows exactly and a local `Term` only as a whole.
   - fwterm sets up cmd.exe itself, through `PROMPT` (`D`, `A`, the prompt, `B`;
     cmd cannot mark output start or report an exit code, so a command's output
     is taken to start on the line after it). `--shell-integration off` stops
-    that. PowerShell and others mark themselves when their profile says to.
+    that. PowerShell (7 and 5.1) is set up too (built 2026-12-28, at the
+    founder's ask): an interactive one (no script or command of its own on
+    its command line) starts with `-NoExit -Command`
+    [`pwsh_prompt.ps1`](../crates/fwterm/src/pwsh_prompt.ps1), which runs
+    after the profile and wraps its prompt with `D;<exit code>`, OSC 7 for
+    a drive directory, `A` and `B`, keeps the last command's status for the
+    profile's prompt, and names the window after the directory unless the
+    profile named it. Checked in a hidden window: a `cd` into a folder with
+    a space came back in `session.txt`, and the log held the title, `D;0`,
+    the OSC 7 and `A`/`B` per prompt. Bash and others mark themselves when
+    their profile says to (the README gives bash's).
   - Keys: Ctrl+Up / Ctrl+Down put the previous or next prompt at the top of
     the view. Ctrl+Shift+O selects a command's output: the one at the top of
     the view, or the latest with output at the live view, without the blank

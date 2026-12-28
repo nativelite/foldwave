@@ -4572,7 +4572,10 @@ keys:
         } else {
             program
         };
-        let shell_args: Vec<&str> = program[1..].iter().map(String::as_str).collect();
+        let mut shell_args: Vec<&str> = program[1..].iter().map(String::as_str).collect();
+        if args.shell_integration {
+            shell_args.extend(powershell_integration(program));
+        }
         let pump = |source, session, last| {
             pump(
                 source,
@@ -4680,6 +4683,32 @@ keys:
             format!(r"$E]7;file://localhost/$P$E\$E]133;D$E\$E]133;A$E\{own}$E]133;B$E\"),
         )]
     }
+
+    /// What PowerShell (7 or Windows PowerShell) takes to do the same:
+    /// `-NoExit -Command` with [`POWERSHELL_PROMPT`], which runs after the
+    /// profile and wraps its prompt, adding the directory (OSC 7) and the
+    /// exit code too. Only for an interactive shell: a command line that
+    /// runs a script or command of its own is left as it is.
+    fn powershell_integration(program: &[String]) -> Vec<&'static str> {
+        let name = std::path::Path::new(&program[0])
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let interactive = program[1..].iter().all(|a| {
+            matches!(
+                a.to_ascii_lowercase().as_str(),
+                "-nologo" | "-noprofile" | "-login" | "-l" | "-sta" | "-mta"
+            )
+        });
+        if !matches!(name.as_str(), "pwsh" | "powershell") || !interactive {
+            return Vec::new();
+        }
+        vec!["-NoExit", "-Command", POWERSHELL_PROMPT]
+    }
+
+    /// The prompt [`powershell_integration`] installs.
+    const POWERSHELL_PROMPT: &str = include_str!("pwsh_prompt.ps1");
 
     /// What a pane's program learns about where it runs (design §8.7c, slice
     /// 1): the terminal's name and version, as other terminals set them, the
@@ -7831,6 +7860,42 @@ keys:
             both.extend(shell_integration("cmd.exe"));
             assert_eq!(both.len(), 5);
             assert_eq!(both[4].0, "PROMPT");
+        }
+
+        #[test]
+        fn interactive_powershell_gets_the_prompt_and_scripts_do_not() {
+            let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+            for interactive in [
+                v(&[r"C:\Program Files\PowerShell\7\pwsh.exe", "-NoLogo"]),
+                v(&["POWERSHELL.EXE"]),
+                v(&["pwsh", "-nologo", "-NoProfile"]),
+            ] {
+                assert_eq!(
+                    powershell_integration(&interactive),
+                    vec!["-NoExit", "-Command", POWERSHELL_PROMPT],
+                    "{interactive:?}"
+                );
+            }
+            for left in [
+                v(&["pwsh.exe", "-File", "build.ps1"]),
+                v(&["pwsh.exe", "-NoLogo", "-Command", "Get-Date"]),
+                v(&["pwsh.exe", "-NoExit"]),
+                v(&["cmd.exe"]),
+                v(&["wsl.exe", "~"]),
+            ] {
+                assert!(powershell_integration(&left).is_empty(), "{left:?}");
+            }
+            // The prompt marks the command's end with its code, the
+            // directory and the prompt itself, and keeps the profile's.
+            for part in [
+                "]133;D;",
+                "]7;file://localhost/",
+                "]133;A",
+                "]133;B",
+                "$function:prompt",
+            ] {
+                assert!(POWERSHELL_PROMPT.contains(part), "{part}");
+            }
         }
 
         fn lines(range: std::ops::Range<u32>) -> Vec<u8> {

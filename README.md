@@ -94,6 +94,11 @@ program last reported (OSC 7, as shells with integration and many prompts
 send), if it exists on this machine. A program that asks for focus reports
 (`?1004`) gets `CSI I` and `CSI O` as its pane gains and loses the focus.
 
+Command Prompt and PowerShell need no setup: fwterm has them report their
+directory and mark their prompts and exit codes, and a PowerShell pane's
+title follows its directory (unless your profile names the window). Start
+fwterm with `--shell-integration off` to leave them as they are.
+
 ### WSL
 
 Set WSL as every pane's shell with `shell = wsl.exe` in the settings file
