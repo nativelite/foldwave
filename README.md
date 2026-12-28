@@ -72,7 +72,10 @@ soonest first, followed by the minutes it has left (`3 ◆ 4m`). A cold cache
 makes the next request write the whole conversation again at the write price.
 `cache_minutes` in the settings file sets how long a cache lives: 60 by
 default, as on a Claude Code subscription; 5 on an API key; `off` hides the
-minutes. `WAITED 42m` at the strip's end is how long agents waited on you
+minutes. foldwave opens with the panes the last window closed with, split the same
+way and each in the directory its program last reported (cmd panes report
+theirs); `restore = off` in the settings file opens one fresh pane instead.
+Only the default shell is started again, never another program. `WAITED 42m` at the strip's end is how long agents waited on you
 today, each agent's wait counted (three waiting ten minutes are thirty),
 added up across fwterm windows in `waited.txt` beside the settings. The activity
 ribbon at each pane's right edge maps the lines the pane holds onto its rows:

@@ -283,6 +283,70 @@ impl Layout {
         }
     }
 
+    /// The tree as text, for keeping a session (`restore.rs`): `a` or `d`
+    /// (across, down), the first side's share, then both sides; `p` and an
+    /// index for a pane. `index` gives each pane's index, or `None` to leave
+    /// the pane out (its sibling takes its place). `None` if nothing is left.
+    pub fn to_text(&self, index: impl Fn(PaneId) -> Option<usize>) -> Option<String> {
+        fn walk(n: &Node, index: &dyn Fn(PaneId) -> Option<usize>) -> Option<String> {
+            match n {
+                Node::Leaf(id) => index(*id).map(|i| format!("p {i}")),
+                Node::Split { dir, ratio, a, b } => match (walk(a, index), walk(b, index)) {
+                    (Some(a), Some(b)) => {
+                        let d = if *dir == Dir::Across { 'a' } else { 'd' };
+                        Some(format!("{d} {ratio:.4} {a} {b}"))
+                    }
+                    (one, other) => one.or(other),
+                },
+            }
+        }
+        walk(self.root.as_ref()?, &index)
+    }
+
+    /// The inverse of [`Layout::to_text`], pane index `i` becoming `ids[i]`;
+    /// `None` unless the text is well formed, every share is between 0 and
+    /// 1, and every pane is named exactly once.
+    pub fn from_text(text: &str, ids: &[PaneId]) -> Option<Layout> {
+        fn node<'a>(
+            t: &mut impl Iterator<Item = &'a str>,
+            ids: &[PaneId],
+            seen: &mut [bool],
+            depth: usize,
+        ) -> Option<Node> {
+            if depth > 64 {
+                return None;
+            }
+            match t.next()? {
+                "p" => {
+                    let i: usize = t.next()?.parse().ok()?;
+                    if std::mem::replace(seen.get_mut(i)?, true) {
+                        return None;
+                    }
+                    Some(Node::Leaf(ids[i]))
+                }
+                d @ ("a" | "d") => {
+                    let ratio: f32 = t.next()?.parse().ok()?;
+                    if !(ratio > 0.0 && ratio < 1.0) {
+                        return None;
+                    }
+                    let a = node(t, ids, seen, depth + 1)?;
+                    let b = node(t, ids, seen, depth + 1)?;
+                    Some(Node::Split {
+                        dir: if d == "a" { Dir::Across } else { Dir::Down },
+                        ratio,
+                        a: Box::new(a),
+                        b: Box::new(b),
+                    })
+                }
+                _ => None,
+            }
+        }
+        let mut seen = vec![false; ids.len()];
+        let mut tokens = text.split_whitespace();
+        let root = node(&mut tokens, ids, &mut seen, 0)?;
+        (tokens.next().is_none() && seen.iter().all(|&s| s)).then_some(Layout { root: Some(root) })
+    }
+
     /// Lay the tree out, or with `zoom` naming one of its panes, that pane
     /// alone over the whole grid: the others keep their places in the tree
     /// but get no cells.
@@ -400,6 +464,61 @@ pub fn neighbor(panes: &[(PaneId, Rect)], from: PaneId, to: Toward) -> Option<Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_layout_goes_to_text_and_back_and_left_out_panes_close_up() {
+        let mut l = Layout::single(10);
+        l.split_with(10, Dir::Across, 11, 0.6);
+        l.split(11, Dir::Down, 12);
+        let index = |id: PaneId| Some(id - 10);
+        let text = l.to_text(index).unwrap();
+        let back = Layout::from_text(&text, &[20, 21, 22]).unwrap();
+        assert_eq!(
+            back.to_text(|id| Some(id - 20)).as_deref(),
+            Some(text.as_str())
+        );
+        assert_eq!(back.place(24, 80).panes.len(), 3);
+        assert_eq!(
+            l.place(24, 80)
+                .panes
+                .iter()
+                .map(|(_, r)| *r)
+                .collect::<Vec<_>>(),
+            back.place(24, 80)
+                .panes
+                .iter()
+                .map(|(_, r)| *r)
+                .collect::<Vec<_>>(),
+            "the same places"
+        );
+        // A pane left out (a teammate's): its sibling takes its place.
+        let without = l.to_text(|id| (id != 12).then(|| id - 10)).unwrap();
+        assert_eq!(
+            Layout::from_text(&without, &[1, 2])
+                .unwrap()
+                .place(24, 80)
+                .panes
+                .len(),
+            2
+        );
+        assert_eq!(l.to_text(|_| None), None);
+        // Damage is refused, not half-built.
+        for bad in [
+            "",
+            "p 0 p 1",
+            "a 0.5 p 0",
+            "a 1.5 p 0 p 1",
+            "a 0.5 p 0 p 0",
+            "p 9",
+            "x",
+        ] {
+            assert!(Layout::from_text(bad, &[1, 2]).is_none(), "{bad:?}");
+        }
+        assert!(
+            Layout::from_text("p 0", &[1, 2]).is_none(),
+            "a pane never named"
+        );
+    }
 
     fn rect(top: usize, left: usize, rows: usize, cols: usize) -> Rect {
         Rect {

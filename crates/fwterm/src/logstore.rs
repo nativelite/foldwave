@@ -82,6 +82,9 @@ pub struct Settings {
     /// lives, for the strip's minutes before a waiting agent goes cold
     /// (`cold.rs`, design §8.7e T4); `off` is `Some(0)`. An hour by default.
     pub cache_minutes: Option<u64>,
+    /// `restore = off`: open with one fresh pane instead of the panes the
+    /// last window closed with (`restore.rs`, design §8.7f; on by default).
+    pub restore: Option<bool>,
     /// `fold = off`: no fold while a pane's program has yet to speak
     /// (`splash.rs`; on by default).
     pub fold: Option<bool>,
@@ -127,6 +130,7 @@ pub fn parse_settings(text: &str) -> Settings {
             "paste_warning" => s.paste_warning = on_off(v),
             "instruments" => s.instruments = on_off(v),
             "ribbon" => s.ribbon = on_off(v),
+            "restore" => s.restore = on_off(v),
             "cache_minutes" => {
                 s.cache_minutes = match v {
                     "off" => Some(0),
@@ -592,6 +596,8 @@ mod tests {
         assert_eq!(parse_settings("cache_minutes = 0\n").cache_minutes, None);
         assert_eq!(parse_settings("cache_minutes = 1441\n").cache_minutes, None);
         assert_eq!(parse_settings("").cache_minutes, None);
+        assert_eq!(parse_settings("restore = off\n").restore, Some(false));
+        assert_eq!(parse_settings("").restore, None);
         assert_eq!(parse_settings("fold = off\n").fold, Some(false));
         assert_eq!(parse_settings("").fold, None);
         assert_eq!(

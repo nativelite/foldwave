@@ -85,6 +85,8 @@ mod oscs;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod probes;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod restore;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod ribbon;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod select;
@@ -139,6 +141,7 @@ mod app {
     use crate::hostlines;
     use crate::icon;
     use crate::links;
+    use crate::restore;
     use crate::waited;
     use crate::wire;
 
@@ -2110,6 +2113,42 @@ keys:
             all.extend_from_slice(bells);
             all.extend_from_slice(statuses);
             std::borrow::Cow::Owned(all)
+        }
+    }
+
+    /// Write the session to restore (design §8.7f, R1) if it changed since
+    /// `written`: the split tree, the focus and each pane's directory, the
+    /// panes a lead opened for its teammates left out. Written beside and
+    /// renamed over, so a crash mid-write leaves the last good one.
+    fn save_session(
+        path: &Option<PathBuf>,
+        layout: &Layout,
+        panes: &[Pane],
+        focus: PaneId,
+        written: &mut Option<String>,
+    ) {
+        let Some(path) = path else { return };
+        let order: Vec<&Pane> = panes.iter().filter(|p| p.parent.is_none()).collect();
+        let index = |id: PaneId| order.iter().position(|p| p.id == id);
+        let Some(tree) = layout.to_text(index) else {
+            return;
+        };
+        let saved = restore::Saved {
+            panes: order.len(),
+            focus: index(focus).unwrap_or(0),
+            dirs: order
+                .iter()
+                .map(|p| p.shared.cwd.lock().unwrap().clone())
+                .collect(),
+            layout: tree,
+        };
+        let text = saved.to_text();
+        if written.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        let tmp = path.with_extension("txt.tmp");
+        if std::fs::write(&tmp, &text).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+            *written = Some(text);
         }
     }
 
@@ -4106,10 +4145,6 @@ keys:
             }
         }
 
-        fn spawn(&self, id: PaneId, rect: Rect) -> io::Result<Pane> {
-            self.spawn_as(id, rect, &SpawnAs::default())
-        }
-
         /// The program a pane runs: `how`'s, else the shell; a Claude Code
         /// that takes it gets `--teammate-mode auto` (§8.7c, slice 4).
         fn program_for(&self, how: &SpawnAs) -> Vec<String> {
@@ -4165,7 +4200,8 @@ keys:
                 status: Mutex::new(None),
                 status_seq: AtomicU64::new(0),
                 clipboard: Mutex::new(None),
-                cwd: Mutex::new(None),
+                // Where it starts, until its program says otherwise (OSC 7).
+                cwd: Mutex::new(cwd.map(str::to_string)),
             });
             let (log, pane_dir) = match &self.logs.store {
                 // The pane host logs; this window only reads the logs.
@@ -4623,7 +4659,9 @@ keys:
         let own = std::env::var("PROMPT").unwrap_or_else(|_| "$P$G".into());
         vec![(
             "PROMPT".into(),
-            format!(r"$E]133;D$E\$E]133;A$E\{own}$E]133;B$E\"),
+            // OSC 7 first: the directory, for new splits and the session to
+            // restore (W4, §8.7f); `$P` is cmd's current drive and path.
+            format!(r"$E]7;file://localhost/$P$E\$E]133;D$E\$E]133;A$E\{own}$E]133;B$E\"),
         )]
     }
 
@@ -5410,8 +5448,32 @@ keys:
             t.apply(&conf.colors);
             probes::set_colors(t.palette.fg, t.palette.bg);
         }
-        let ids: Vec<PaneId> = (0..args.panes).collect();
-        let mut layout = Layout::grid(&ids);
+        // The panes the last window closed with (design §8.7f, R1), unless
+        // a program, a pane count or a benchmark was asked for, the first
+        // run just ran, or `restore = off`; else the asked-for grid.
+        let session_path = logstore::app_dir(logstore::user_base()).map(|a| a.join("session.txt"));
+        let restoring = !args.shell_set
+            && args.panes == 1
+            && args.stats.is_none()
+            && !asked
+            && settings().1.restore.unwrap_or(true);
+        let saved = session_path
+            .as_ref()
+            .filter(|_| restoring)
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| restore::Saved::from_text(&t))
+            .and_then(|s| {
+                let ids: Vec<PaneId> = (0..s.panes).collect();
+                Layout::from_text(&s.layout, &ids).map(|l| (ids, l, s.dirs, s.focus))
+            });
+        let (ids, mut layout, dirs, first_focus) = match saved {
+            Some(restored) => restored,
+            None => {
+                let ids: Vec<PaneId> = (0..args.panes).collect();
+                let layout = Layout::grid(&ids);
+                (ids, layout, Vec::new(), 0)
+            }
+        };
         let mut placement = place_panes(
             &layout,
             None,
@@ -5423,7 +5485,13 @@ keys:
         let mut panes = placement
             .panes
             .iter()
-            .map(|&(id, rect)| spawner.spawn(id, rect))
+            .map(|&(id, rect)| {
+                let how = SpawnAs {
+                    cwd: dirs.get(id).cloned().flatten(),
+                    ..SpawnAs::default()
+                };
+                spawner.spawn_as(id, rect, &how)
+            })
             .collect::<io::Result<Vec<Pane>>>()?;
         // The panes the window opens with show the fold at once and whole.
         start_times.panes = panes_from.elapsed();
@@ -5455,8 +5523,11 @@ keys:
                 }
             }
         };
-        let mut next_id = args.panes;
-        let mut focus: PaneId = 0;
+        let mut next_id = ids.len();
+        let mut focus: PaneId = first_focus;
+        // What `session.txt` holds as last written, and when it was checked.
+        let mut session_written: Option<String> = None;
+        let mut session_checked = Instant::now();
         let mut zoom: Option<PaneId> = (args.zoom && args.panes > 1).then_some(0);
         let mut find_bar: Option<FindBar> = None;
         // A paste that would run several lines, waiting for Enter or Esc
@@ -6997,6 +7068,7 @@ keys:
                     }
                     Event::CloseRequested => {
                         finish(&frames);
+                        save_session(&session_path, &layout, &panes, focus, &mut session_written);
                         for p in &panes {
                             p.flush_log();
                         }
@@ -7060,7 +7132,11 @@ keys:
                 press = None;
             }
             if layout.is_empty() {
-                // The last pane closed: so does the window, with its code.
+                // The last pane closed: so does the window, with its code,
+                // and there is nothing to restore (R1).
+                if let Some(path) = &session_path {
+                    let _ = std::fs::remove_file(path);
+                }
                 finish(&frames);
                 return Ok(code);
             }
@@ -7356,6 +7432,12 @@ keys:
                         let _ = std::fs::write(path, text);
                     }
                 }
+            }
+            // The session to restore (R1), written when it changes, checked
+            // once a second.
+            if session_checked.elapsed() >= Duration::from_secs(1) {
+                session_checked = Instant::now();
+                save_session(&session_path, &layout, &panes, focus, &mut session_written);
             }
             // Text a pane's program put on the clipboard (OSC 52, W4).
             for p in &panes {
