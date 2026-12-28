@@ -33,6 +33,10 @@ pub struct Readings {
     /// Their agents lead the roster in this order, each followed by its
     /// minutes; the rest follow in pane order.
     pub warm: Vec<(usize, std::time::Duration)>,
+    /// How long agents waited on the human today, in minutes, every
+    /// window's added up (`waited.rs`, design §8.7e T5); shown once above
+    /// zero.
+    pub waited: u64,
     /// Decisions agents in the panes are waiting on.
     pub decisions: usize,
     /// The newest thing not yet looked at (a decision, an agent finished or
@@ -145,6 +149,11 @@ pub fn segments(r: &Readings) -> Vec<(String, Kind)> {
                 out.push((format!(" {}", crate::cold::minutes(left)), kind));
             }
         }
+    }
+    if r.waited > 0 {
+        out.push(("  ·  ".into(), Kind::Label));
+        out.push(("WAITED ".into(), Kind::Label));
+        out.push((crate::waited::show(r.waited), Kind::Value));
     }
     out
 }
@@ -280,6 +289,7 @@ mod tests {
             hosts: Some((16, 16)),
             agents: Vec::new(),
             warm: Vec::new(),
+            waited: 0,
             decisions: 0,
             ask: None,
             title: None,
@@ -312,6 +322,7 @@ mod tests {
             hosts: None,
             agents: Vec::new(),
             warm: Vec::new(),
+            waited: 0,
             decisions: 0,
             ask: None,
             title: None,
@@ -333,6 +344,7 @@ mod tests {
                 (3, vec![Status::Finished, Status::Failed]),
             ],
             warm: Vec::new(),
+            waited: 0,
             decisions: 1,
             ask: None,
             title: None,
@@ -388,6 +400,7 @@ mod tests {
                 (3, Duration::from_secs(45)),
                 (2, Duration::from_secs(52 * 60 + 30)),
             ],
+            waited: 0,
             decisions: 0,
             ask: None,
             title: None,
@@ -412,6 +425,31 @@ mod tests {
     }
 
     #[test]
+    fn the_days_waiting_shows_last_once_there_is_any() {
+        let r = Readings {
+            panes: 1,
+            focus: 1,
+            cpu: None,
+            log: None,
+            index: "OFF",
+            hosts: None,
+            agents: vec![(1, vec![Status::Waiting])],
+            warm: Vec::new(),
+            waited: 65,
+            decisions: 0,
+            ask: None,
+            title: None,
+        };
+        assert!(
+            text(&r).ends_with("AGENTS 1 \u{25C6}  ·  WAITED 1h 05m"),
+            "{}",
+            text(&r)
+        );
+        let none = Readings { waited: 0, ..r };
+        assert!(!text(&none).contains("WAITED"));
+    }
+
+    #[test]
     fn decisions_waiting_show_their_count_and_the_newest_unseen() {
         let r = Readings {
             panes: 2,
@@ -422,6 +460,7 @@ mod tests {
             hosts: None,
             agents: Vec::new(),
             warm: Vec::new(),
+            waited: 0,
             decisions: 2,
             ask: Some("dev_1: deploy: merge?".into()),
             title: None,
@@ -476,6 +515,7 @@ mod tests {
             hosts: None,
             agents: Vec::new(),
             warm: Vec::new(),
+            waited: 0,
             decisions: 1,
             ask: Some("dev_1: deploy: merge this very long branch name now?".into()),
             title: None,
@@ -496,6 +536,7 @@ mod tests {
         let short = Readings {
             ask: None,
             title: None,
+            waited: 0,
             decisions: 0,
             ..r
         };
@@ -529,6 +570,7 @@ mod tests {
             hosts: None,
             agents: Vec::new(),
             warm: Vec::new(),
+            waited: 0,
             decisions: 0,
             ask: None,
             title: None,

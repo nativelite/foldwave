@@ -1353,6 +1353,14 @@ pub fn alt_down() -> bool {
     MODIFIERS.load(Ordering::Relaxed) & 4 != 0
 }
 
+/// Today's date where the user is (`GetLocalTime`): year, month, day.
+pub fn local_date() -> (u16, u8, u8) {
+    let mut t = SystemTime::default();
+    // SAFETY: `t` is a valid SYSTEMTIME for the call to fill.
+    unsafe { GetLocalTime(&mut t) };
+    (t.year, t.month as u8, t.day as u8)
+}
+
 /// Opens an `http://` or `https://` link in the user's browser
 /// (`ShellExecuteW`, the shell's `open`). Any other scheme is refused here
 /// too, so no caller can start a program or open a file through it.

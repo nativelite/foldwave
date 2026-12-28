@@ -102,6 +102,8 @@ mod team;
 mod theme;
 mod titlebar;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod waited;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod wire;
 // Built into the executable by build.rs; here for its tests.
 #[cfg(test)]
@@ -137,6 +139,7 @@ mod app {
     use crate::hostlines;
     use crate::icon;
     use crate::links;
+    use crate::waited;
     use crate::wire;
 
     mod host;
@@ -5462,6 +5465,16 @@ keys:
         let mut paste_warning = settings().1.paste_warning.unwrap_or(true);
         // How long an agent's prompt cache lives (`cache_minutes`; T4).
         let mut cache_life = cold::life(settings().1.cache_minutes);
+        // Blocked minutes (T5): today's count, kept beside the settings and
+        // added to every 30 s (`waited.rs`).
+        let waited_path = logstore::app_dir(logstore::user_base()).map(|a| a.join("waited.txt"));
+        let read_waited =
+            |p: &Option<PathBuf>| p.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
+        let mut waited = waited::Tally::new(
+            crate::plat::local_date(),
+            read_waited(&waited_path).as_deref(),
+        );
+        let (mut waited_tick, mut waited_synced) = (Instant::now(), Instant::now());
         // The settings sheet, while open (Ctrl+,).
         let mut sheet: Option<settings_ui::Form> = None;
         // The help sheet (F1, or ? HELP in the strip); never open with the
@@ -7328,6 +7341,22 @@ keys:
                 }
                 focus_told = focus_now;
             }
+            // Blocked minutes (T5): the time since the last turn, once for
+            // each agent waiting on the human; written every 30 s.
+            {
+                let now = Instant::now();
+                let waiting = panes.iter().filter(|p| p.warmth.waiting()).count();
+                let seconds = now.duration_since(waited_tick).as_secs_f64();
+                waited.tick(crate::plat::local_date(), seconds, waiting);
+                waited_tick = now;
+                if now.duration_since(waited_synced) >= Duration::from_secs(30) {
+                    waited_synced = now;
+                    if let Some(path) = &waited_path {
+                        let text = waited.sync(read_waited(&waited_path).as_deref());
+                        let _ = std::fs::write(path, text);
+                    }
+                }
+            }
             // Text a pane's program put on the clipboard (OSC 52, W4).
             for p in &panes {
                 let text = p.shared.clipboard.lock().unwrap().take();
@@ -7400,6 +7429,7 @@ keys:
                             .collect::<Vec<_>>(),
                         &panes,
                     ),
+                    waited: waited.minutes(),
                     warm: cold::order(
                         panes.iter().enumerate().map(|(i, p)| (i + 1, p.warmth)),
                         Instant::now(),

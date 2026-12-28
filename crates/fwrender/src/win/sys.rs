@@ -599,8 +599,24 @@ pub const CF_DIB: u32 = 8;
 /// Clipboard format: files copied in Explorer, as an `HDROP`.
 pub const CF_HDROP: u32 = 15;
 
+/// `SYSTEMTIME` (minwinbase.h).
+#[repr(C)]
+#[derive(Default)]
+pub struct SystemTime {
+    pub year: u16,
+    pub month: u16,
+    pub day_of_week: u16,
+    pub day: u16,
+    pub hour: u16,
+    pub minute: u16,
+    pub second: u16,
+    pub milliseconds: u16,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
+    /// The local date and time, by the machine's time zone.
+    pub fn GetLocalTime(time: *mut SystemTime);
     pub fn GetModuleHandleW(name: *const u16) -> Hinstance;
     /// Returns a pseudo-handle for the calling thread (no need to close).
     pub fn GetCurrentThread() -> Handle;

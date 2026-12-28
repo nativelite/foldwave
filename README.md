@@ -72,7 +72,9 @@ soonest first, followed by the minutes it has left (`3 ◆ 4m`). A cold cache
 makes the next request write the whole conversation again at the write price.
 `cache_minutes` in the settings file sets how long a cache lives: 60 by
 default, as on a Claude Code subscription; 5 on an API key; `off` hides the
-minutes. The activity
+minutes. `WAITED 42m` at the strip's end is how long agents waited on you
+today, each agent's wait counted (three waiting ten minutes are thirty),
+added up across fwterm windows in `waited.txt` beside the settings. The activity
 ribbon at each pane's right edge maps the lines the pane holds onto its rows:
 where commands started, in red where one failed, and where the view is.
 `instruments = off` and `ribbon = off` in the settings file (or the settings

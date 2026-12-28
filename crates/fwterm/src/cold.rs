@@ -53,6 +53,12 @@ impl Warmth {
         }
     }
 
+    /// Whether it waits on the human now: it stopped working and its
+    /// status has not ended (T5 counts this time, warm or cold).
+    pub fn waiting(&self) -> bool {
+        self.since.is_some()
+    }
+
     /// How long it has before it goes cold, while it waits and is still
     /// warm; `None` while it works, once it is cold, and with no clock.
     pub fn left(&self, now: Instant, life: Duration) -> Option<Duration> {
