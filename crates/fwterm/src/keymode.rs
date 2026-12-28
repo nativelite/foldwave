@@ -34,12 +34,16 @@ pub struct Mode {
     pub kitty: u8,
     /// DECCKM: application cursor keys.
     pub app_cursor: bool,
+    /// `?1004`: the program wants `CSI I` / `CSI O` when its pane gains or
+    /// loses the focus (design §8.7d, W4).
+    pub focus: bool,
 }
 
 impl Mode {
-    /// One byte, for an atomic and the wire: the flags low, DECCKM high.
+    /// One byte, for an atomic and the wire: the flags low, focus reports
+    /// at bit 6, DECCKM high.
     pub fn packed(self) -> u8 {
-        (self.kitty & 0x1F) | (self.app_cursor as u8) << 7
+        (self.kitty & 0x1F) | (self.focus as u8) << 6 | (self.app_cursor as u8) << 7
     }
 
     /// The inverse of [`Mode::packed`].
@@ -47,6 +51,7 @@ impl Mode {
         Mode {
             kitty: b & 0x1F,
             app_cursor: b & 0x80 != 0,
+            focus: b & 0x40 != 0,
         }
     }
 }
@@ -59,6 +64,7 @@ pub struct Modes {
     alt: Vec<u8>,
     in_alt: bool,
     app_cursor: bool,
+    focus: bool,
 }
 
 impl Modes {
@@ -67,6 +73,7 @@ impl Modes {
         Mode {
             kitty: self.flags(),
             app_cursor: self.app_cursor,
+            focus: self.focus,
         }
     }
 
@@ -113,6 +120,7 @@ impl Modes {
                 for p in seq::params(params) {
                     match p {
                         1 => self.app_cursor = set,
+                        1004 => self.focus = set,
                         47 | 1047 | 1049 => self.switch(set),
                         _ => {}
                     }
@@ -310,7 +318,8 @@ mod tests {
                 s.mode(),
                 Mode {
                     kitty: 1,
-                    app_cursor: true
+                    app_cursor: true,
+                    focus: false,
                 },
                 "cut at {cut}"
             );
@@ -334,14 +343,22 @@ mod tests {
             Mode {
                 kitty: 1,
                 app_cursor: false,
+                focus: false,
             },
             Mode {
                 kitty: 1,
                 app_cursor: true,
+                focus: true,
             },
             Mode {
                 kitty: 0,
                 app_cursor: true,
+                focus: false,
+            },
+            Mode {
+                kitty: 0x1F,
+                app_cursor: false,
+                focus: true,
             },
         ] {
             assert_eq!(Mode::unpacked(m.packed()), m);

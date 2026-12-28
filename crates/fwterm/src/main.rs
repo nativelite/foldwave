@@ -81,6 +81,7 @@ mod links;
 mod logstore;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod mouse;
+mod oscs;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod probes;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -2614,6 +2615,11 @@ keys:
         /// design §8.7d W3), and a count of its changes.
         status: Mutex<Option<status::Summary>>,
         status_seq: AtomicU64,
+        /// Text the program put on the clipboard (OSC 52), for the window to
+        /// set and take, and the directory it last said it is in (OSC 7),
+        /// kept for new splits (design §8.7d, W4).
+        clipboard: Mutex<Option<String>>,
+        cwd: Mutex<Option<String>>,
     }
 
     /// When output flowed, across every pane, for `--stats`.
@@ -3803,6 +3809,12 @@ keys:
                     *shared.status.lock().unwrap() = s;
                     shared.status_seq.fetch_add(1, Ordering::AcqRel);
                 }
+                if let Some(text) = answers.take_clipboard() {
+                    *shared.clipboard.lock().unwrap() = Some(text);
+                }
+                if let Some(dir) = answers.take_cwd() {
+                    *shared.cwd.lock().unwrap() = Some(dir);
+                }
                 if let Some(session) = session.as_ref().and_then(Weak::upgrade) {
                     // Before the Watcher's: a probe is answered before the
                     // DA1 that programs send after it.
@@ -3986,6 +3998,9 @@ keys:
         program: Option<Vec<String>>,
         parent: Option<PaneId>,
         role: Option<String>,
+        /// Where the program starts: the directory the focused pane's
+        /// program last named (OSC 7, W4), if it exists; else fwterm's own.
+        cwd: Option<String>,
     }
 
     /// Restarts a crashed host at most this often before its pane closes.
@@ -4038,6 +4053,7 @@ keys:
                 &pane.program,
                 &pane.token,
                 self.shim.as_deref(),
+                None,
             ) {
                 Ok(session) => {
                     pane.session = session;
@@ -4077,6 +4093,7 @@ keys:
             let args = self.args;
             let program = self.program_for(how);
             let token = team::token();
+            let cwd = how.cwd.as_deref().filter(|d| Path::new(d).is_dir());
             let (rows, cols) = (rect.rows.max(1), rect.cols.max(1));
             let shared = Arc::new(Shared {
                 term: Mutex::new(Emu::Local({
@@ -4108,6 +4125,8 @@ keys:
                 keymode: AtomicU8::new(0),
                 status: Mutex::new(None),
                 status_seq: AtomicU64::new(0),
+                clipboard: Mutex::new(None),
+                cwd: Mutex::new(None),
             });
             let (log, pane_dir) = match &self.logs.store {
                 // The pane host logs; this window only reads the logs.
@@ -4166,6 +4185,7 @@ keys:
                     &program,
                     &token,
                     self.shim.as_deref(),
+                    cwd,
                 )?;
                 return Ok(Pane {
                     id,
@@ -4207,6 +4227,7 @@ keys:
                 &program,
                 &token,
                 self.shim.as_deref(),
+                cwd,
             )?;
             Ok(Pane {
                 id,
@@ -4264,10 +4285,15 @@ keys:
         program: &[String],
         token: &str,
         shim: Option<&Path>,
+        cwd: Option<&str>,
     ) -> io::Result<Arc<Mutex<Session>>> {
         use std::process::{Command, Stdio};
         *shared.term.lock().unwrap() = Emu::Remote(wire::Mirror::new(rows, cols));
         let mut cmd = Command::new(std::env::current_exe()?);
+        // The host's program inherits the host's directory.
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
         cmd.arg("--pane-host")
             .args(["--host-size", &format!("{rows}x{cols}")])
             .args(["--history", &args.history.to_string()])
@@ -4395,6 +4421,14 @@ keys:
                         *shared.status.lock().unwrap() = s;
                         shared.status_seq.fetch_add(1, Ordering::AcqRel);
                     }
+                    Ok(wire::FromHost::Clipboard(text)) => {
+                        *shared.clipboard.lock().unwrap() = Some(text);
+                        shared.pending.store(true, Ordering::Release);
+                        wake();
+                    }
+                    Ok(wire::FromHost::Cwd(dir)) => {
+                        *shared.cwd.lock().unwrap() = Some(dir);
+                    }
                     Ok(wire::FromHost::Notice(n)) => {
                         shared.notices.lock().unwrap().push(n);
                     }
@@ -4440,6 +4474,7 @@ keys:
         program: &[String],
         token: &str,
         shim: Option<&Path>,
+        cwd: Option<&str>,
     ) -> io::Result<Arc<Mutex<Session>>> {
         let program = if program.is_empty() {
             &args.shell[..]
@@ -4481,6 +4516,9 @@ keys:
         let session = if args.pipe {
             use std::process::{Command, Stdio};
             let mut command = Command::new(&program[0]);
+            if let Some(dir) = cwd {
+                command.current_dir(dir);
+            }
             command
                 .args(&shell_args)
                 .envs(env.iter().map(|(k, v)| (k, v)))
@@ -4509,8 +4547,14 @@ keys:
                 _job: job,
             }))
         } else {
-            let pty =
-                pty::Pty::spawn_with_env(&program[0], &shell_args, rows as u16, cols as u16, &env)?;
+            let pty = pty::Pty::spawn_full(
+                &program[0],
+                &shell_args,
+                rows as u16,
+                cols as u16,
+                &env,
+                cwd,
+            )?;
             let mut reader = pty.reader()?;
             let session = Arc::new(Mutex::new(Session::Console(pty)));
             pump(
@@ -5475,6 +5519,10 @@ keys:
         let mut input = Vec::new();
         let mut last_draw: Option<Instant> = None;
         let mut last_input = Instant::now();
+        // Focus reports (`?1004`, W4): whether the window has the keyboard,
+        // and the pane last told it has the focus (`CSI I`), if any.
+        let mut window_focused = true;
+        let mut focus_told: Option<PaneId> = None;
         // The panes moved, or the focus did: redraw every pane and divider.
         let mut layout_dirty = true;
         // A key taken as a command still sends its character; drop it.
@@ -5760,6 +5808,7 @@ keys:
                                                 program: Some(argv.clone()),
                                                 parent: Some(env.caller),
                                                 role,
+                                                cwd: None,
                                             };
                                             match spawner.spawn_as(id, rect, &how) {
                                                 Ok(p) => {
@@ -6616,7 +6665,16 @@ keys:
                                     .find(|(p, _)| *p == id)
                                     .map(|(_, r)| *r)
                                     .unwrap_or_default();
-                                match spawner.spawn(id, rect) {
+                                // The new half starts where the focused
+                                // pane's program says it is (OSC 7, W4).
+                                let how = SpawnAs {
+                                    cwd: panes
+                                        .iter()
+                                        .find(|p| p.id == focus)
+                                        .and_then(|p| p.shared.cwd.lock().unwrap().clone()),
+                                    ..SpawnAs::default()
+                                };
+                                match spawner.spawn_as(id, rect, &how) {
                                     Ok(p) => {
                                         panes.push(p);
                                         focus = id;
@@ -6866,6 +6924,7 @@ keys:
                         }
                         clear(&mut selection, &panes);
                     }
+                    Event::Focus(on) => window_focused = on,
                     Event::Resized(w, h) if w > 0 && h > 0 => {
                         if let Err(e) = surface.resize(w, h) {
                             surface = after_draw_error(surface, e, &atlas, &mut gpu_faults)?;
@@ -7215,6 +7274,31 @@ keys:
                     p.warmth_seq = seq;
                     let state = p.shared.status.lock().unwrap().as_ref().map(|s| s.state);
                     p.warmth.on(state, Instant::now());
+                }
+            }
+            // Focus reports (`?1004`, W4): the pane that loses the focus,
+            // to the window or to another pane, gets `CSI O`, the one that
+            // gains it `CSI I`, each only if its program asked for them.
+            let focus_now = window_focused.then_some(focus);
+            if focus_now != focus_told {
+                for (id, bytes) in [(focus_told, &b"\x1b[O"[..]), (focus_now, &b"\x1b[I"[..])] {
+                    let Some(p) = id.and_then(|id| panes.iter().find(|p| p.id == id)) else {
+                        continue;
+                    };
+                    let mode = keymode::Mode::unpacked(p.shared.keymode.load(Ordering::Acquire));
+                    if mode.focus {
+                        let _ = p.session.lock().unwrap().write(bytes);
+                    }
+                }
+                focus_told = focus_now;
+            }
+            // Text a pane's program put on the clipboard (OSC 52, W4).
+            for p in &panes {
+                let text = p.shared.clipboard.lock().unwrap().take();
+                if let Some(text) = text {
+                    if let Err(e) = surface.window().set_clipboard(&text) {
+                        say!("fwterm: a program's copy (OSC 52): {e}");
+                    }
                 }
             }
             if strip_rows > 0
@@ -7935,6 +8019,8 @@ keys:
                 keymode: AtomicU8::new(0),
                 status: Mutex::new(None),
                 status_seq: AtomicU64::new(0),
+                clipboard: Mutex::new(None),
+                cwd: Mutex::new(None),
             })
         }
 

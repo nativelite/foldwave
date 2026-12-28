@@ -2384,6 +2384,35 @@ else. Tested: the finder's unit tests. *Not checked:* in a window (a real
 Ctrl+click opens a browser on the founder's machine, so it waits for the
 founder); no underline or hand pointer on hover yet.
 
+**W4c, built 2026-12-27: clipboard, directory, focus.** All three are read
+by fwterm's own scanner (`probes::Scanner`, beside OSC 7501), not vterm,
+whose `Notice` atrium matches exhaustively, so no engine crate changed.
+- *OSC 52* ([`oscs.rs`](../crates/fwterm/src/oscs.rs)): base64 UTF-8 text
+  up to 768 KiB goes on the clipboard, every selection name (`c p q s 0-7`)
+  being the clipboard as in Windows Terminal. The query (`?`) is never
+  answered, and an empty or broken payload leaves the clipboard alone. The
+  scanner carries an OSC 52 across reads up to its limit
+  (`seq::OSC52_CARRY_MAX`); other sequences keep 4 KiB.
+- *OSC 7*: a `file://` URL whose host is empty, `localhost` or this machine
+  names the pane's directory, percent-decoded, `/C:/x` read as `C:/x`. A new
+  split starts there if the directory exists (`SpawnAs::cwd`: the pane
+  host's own directory, the pipe child's, or `Pty::spawn_full`'s).
+- *Focus reports*: `?1004` is followed by `keymode` (bit 6 of the packed
+  mode, so it crosses to pane hosts on the existing `KeyMode` message) and
+  reported by DECRQM. fwrender has a new `Event::Focus` (`WM_SETFOCUS` /
+  `WM_KILLFOCUS`; Wayland's keyboard enter / leave). The pane that loses the
+  focus, to another window or another pane, gets `CSI O`, the one that gains
+  it `CSI I`.
+- The wire has `FromHost::Clipboard` and `FromHost::Cwd`.
+
+Checked in a window (hidden, pane hosts on, a Node probe as the pane's
+program, no capture): the clipboard read `fwterm-osc52-check ✓` after the
+probe's OSC 52 (the founder's clipboard saved and restored around it); a
+posted `WM_KILLFOCUS` then `WM_SETFOCUS` reached the probe as `CSI O` then
+`CSI I`. *Not checked in a window:* a split starting in an OSC 7 directory
+(unit tests cover the parsing; the spawn passes the directory on). fwrender's
+Wayland change type-checks for Linux and was not run there.
+
 **After W1-W4 (proposals, not ordered).**
 - *An unread queue.* A ring on each pane with something unread (a 7501
   status, OSC 9, the bell) and one key for the newest, as cmux has.

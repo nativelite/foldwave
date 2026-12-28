@@ -670,6 +670,7 @@ impl Inner {
                 self.keys.held = None;
                 self.keys.mods = 0;
                 MODS.store(0, Ordering::Relaxed);
+                self.push(Event::Focus(false));
             }
             K::Key {
                 key, state, serial, ..
@@ -701,7 +702,10 @@ impl Inner {
                     Duration::from_millis(delay.max(0) as u64),
                 );
             }
-            K::Enter { serial, .. } => self.serial = serial,
+            K::Enter { serial, .. } => {
+                self.serial = serial;
+                self.push(Event::Focus(true));
+            }
         }
     }
 

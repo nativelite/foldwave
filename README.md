@@ -81,7 +81,12 @@ title bar; its bell colours its pane's brackets for a moment, flashes the
 taskbar button, and asks for Ctrl+Shift+J when the pane is not the focused
 one; its notification (OSC 9) shows in the bar for a few seconds (`notify =
 windows` also raises a Windows notification, `off` shows neither); its
-progress (OSC 9;4) is a badge on the pane and on the taskbar button.
+progress (OSC 9;4) is a badge on the pane and on the taskbar button. A
+program can put text on the clipboard (OSC 52) but never read it: the query
+gets no answer. A new split starts in the directory the focused pane's
+program last reported (OSC 7, as shells with integration and many prompts
+send), if it exists on this machine. A program that asks for focus reports
+(`?1004`) gets `CSI I` and `CSI O` as its pane gains and loses the focus.
 
 Claude Code's agent teams open as panes. Every pane carries `TMUX` and a
 `tmux.exe` on its PATH that is fwterm itself, so a lead's teammates split the

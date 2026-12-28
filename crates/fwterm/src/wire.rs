@@ -62,6 +62,12 @@ pub enum FromHost {
     /// What the pane shows of its program's own status changed (OSC 7501,
     /// `status::Summary`); `None`: nothing any more.
     Status(Option<crate::status::Summary>),
+    /// Text the program put on the clipboard (OSC 52, `oscs.rs`): the
+    /// window sets it.
+    Clipboard(String),
+    /// The directory the program says it is in changed (OSC 7): the window
+    /// starts new splits there.
+    Cwd(String),
 }
 
 /// To the host.
@@ -371,6 +377,8 @@ const T_BLOCK: u8 = 5;
 const T_NOTICE: u8 = 6;
 const T_KEYMODE: u8 = 7;
 const T_STATUS: u8 = 8;
+const T_CLIPBOARD: u8 = 9;
+const T_CWD: u8 = 10;
 const T_INPUT: u8 = 11;
 const T_RESIZE: u8 = 12;
 const T_SHED: u8 = 13;
@@ -697,6 +705,14 @@ impl FromHost {
                 }
                 T_STATUS
             }
+            FromHost::Clipboard(t) => {
+                b.extend_from_slice(t.as_bytes());
+                T_CLIPBOARD
+            }
+            FromHost::Cwd(d) => {
+                b.extend_from_slice(d.as_bytes());
+                T_CWD
+            }
         };
         write_frame(w, tag, &b)
     }
@@ -833,6 +849,15 @@ impl FromHost {
                         msg,
                     })
                 })
+            }
+            T_CLIPBOARD | T_CWD => {
+                let s = std::str::from_utf8(&body[b.at..]).map_err(|_| bad())?;
+                b.at = body.len();
+                if tag == T_CLIPBOARD {
+                    FromHost::Clipboard(s.to_string())
+                } else {
+                    FromHost::Cwd(s.to_string())
+                }
             }
             T_BLOCK => {
                 let generation = b.u32()?;
@@ -1124,6 +1149,9 @@ mod tests {
                 percent: 100,
             }),
             FromHost::KeyMode(0x81),
+            FromHost::KeyMode(0x41),
+            FromHost::Clipboard("copied \u{2713}\nline two".into()),
+            FromHost::Cwd("C:/Users/u/My Docs".into()),
             FromHost::Status(None),
             FromHost::Status(Some(crate::status::Summary {
                 state: crate::status::State::Blocked,

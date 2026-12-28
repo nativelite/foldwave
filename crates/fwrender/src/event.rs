@@ -12,6 +12,9 @@ pub enum Event {
     /// The client area is now `width x height` physical pixels (`WM_SIZE`;
     /// `0 x 0` when minimized).
     Resized(u32, u32),
+    /// The window gained (`true`) or lost the keyboard focus
+    /// (`WM_SETFOCUS` / `WM_KILLFOCUS`; Wayland's keyboard enter / leave).
+    Focus(bool),
     /// A typed character (`WM_CHAR`), surrogate pairs already joined.
     Char(char),
     /// A key went down or up (`WM_KEYDOWN` / `WM_KEYUP`); `vk` is the

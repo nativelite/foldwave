@@ -211,10 +211,12 @@ mod tests {
     const LEGACY: Mode = Mode {
         kitty: 0,
         app_cursor: false,
+        focus: false,
     };
     const KITTY: Mode = Mode {
         kitty: 1,
         app_cursor: false,
+        focus: false,
     };
 
     fn e(k: Key, m: Mods, mode: Mode) -> Option<String> {

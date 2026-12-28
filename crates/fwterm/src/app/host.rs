@@ -60,6 +60,8 @@ pub fn run(args: &Args) -> io::Result<i32> {
         keymode: AtomicU8::new(0),
         status: Mutex::new(None),
         status_seq: AtomicU64::new(0),
+        clipboard: Mutex::new(None),
+        cwd: Mutex::new(None),
     });
     // To the window: updates from the loop below, history from the input
     // thread, blocks from the logger; one whole message at a time.
@@ -123,6 +125,8 @@ pub fn run(args: &Args) -> io::Result<i32> {
         &args.shell,
         &args.host_token,
         args.host_shim.as_deref().map(std::path::Path::new),
+        // The window started this host in the directory the pane starts in.
+        None,
     )?;
 
     // From the window: keys, resizes, requests for history. Its end is the
@@ -218,6 +222,7 @@ pub fn run(args: &Args) -> io::Result<i32> {
     let mut sent_mode = 0u8;
     // The status changes told to the window.
     let mut sent_status = 0u64;
+    let mut sent_cwd: Option<String> = None;
     loop {
         {
             let mut ready = signal.0.lock().unwrap();
@@ -273,6 +278,14 @@ pub fn run(args: &Args) -> io::Result<i32> {
             let s = shared.status.lock().unwrap().clone();
             FromHost::Status(s).write(&mut *o)?;
             sent_status = seq;
+        }
+        if let Some(text) = shared.clipboard.lock().unwrap().take() {
+            FromHost::Clipboard(text).write(&mut *o)?;
+        }
+        let cwd = shared.cwd.lock().unwrap().clone();
+        if cwd.is_some() && cwd != sent_cwd {
+            FromHost::Cwd(cwd.clone().unwrap_or_default()).write(&mut *o)?;
+            sent_cwd = cwd;
         }
         if let Some(u) = update {
             FromHost::Update(u).write(&mut *o)?;

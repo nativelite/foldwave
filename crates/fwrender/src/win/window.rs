@@ -1011,6 +1011,10 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: 
             push(Event::Resized(w, h));
             0
         }
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            push(Event::Focus(msg == WM_SETFOCUS));
+            0
+        }
         WM_CHAR => {
             let unit = wparam as u16;
             match unit {

@@ -64,7 +64,7 @@ pub fn parse_colors_arg(s: &str) -> Option<(u32, u32)> {
 
 /// The private modes DECRQM reports, as `vterm` keeps them, and whether
 /// each is set after a reset.
-const TRACKED: [(u16, bool); 12] = [
+const TRACKED: [(u16, bool); 13] = [
     (1, false),    // DECCKM
     (7, true),     // autowrap
     (25, true),    // cursor shown
@@ -72,6 +72,7 @@ const TRACKED: [(u16, bool); 12] = [
     (1000, false), // mouse: clicks
     (1002, false), // mouse: drags
     (1003, false), // mouse: any motion
+    (1004, false), // focus reports (W4)
     (1006, false), // mouse: SGR encoding
     (1047, false), // alternate screen
     (1049, false), // alternate screen, cursor saved
@@ -102,6 +103,11 @@ pub struct Scanner {
     records: status::Records,
     shown: Option<status::Summary>,
     status_changed: bool,
+    /// Text the program put on the clipboard (OSC 52) and the directory it
+    /// says it is in (OSC 7), since last taken (`oscs.rs`, W4).
+    clipboard: Option<String>,
+    cwd: Option<String>,
+    host: String,
 }
 
 impl Default for Scanner {
@@ -113,6 +119,9 @@ impl Default for Scanner {
             records: status::Records::default(),
             shown: None,
             status_changed: false,
+            clipboard: None,
+            cwd: None,
+            host: crate::oscs::this_host(),
         }
     }
 }
@@ -122,11 +131,23 @@ impl Scanner {
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         let (keys, set, records) = (&mut self.keys, &mut self.set, &mut self.records);
+        let (clipboard, cwd, host) = (&mut self.clipboard, &mut self.cwd, &self.host);
         let mut touched = false;
         self.tok.feed(chunk, |s| {
             keys.on(&s, &mut out);
             answer(set, &s, &mut out);
             touched |= follow_status(records, &s, &mut out);
+            if let Seq::Osc { payload, .. } = s {
+                if let Some(body) = payload.strip_prefix(b"52;") {
+                    if let Some(text) = crate::oscs::clipboard(body) {
+                        *clipboard = Some(text);
+                    }
+                } else if let Some(body) = payload.strip_prefix(b"7;") {
+                    if let Some(dir) = crate::oscs::cwd(body, host) {
+                        *cwd = Some(dir);
+                    }
+                }
+            }
         });
         if touched {
             let now = self.records.summary();
@@ -147,6 +168,16 @@ impl Scanner {
     /// the last call: `Some(None)` when nothing is to be shown any more.
     pub fn take_status(&mut self) -> Option<Option<status::Summary>> {
         std::mem::take(&mut self.status_changed).then(|| self.shown.clone())
+    }
+
+    /// The text the program last put on the clipboard (OSC 52), once.
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        self.clipboard.take()
+    }
+
+    /// The directory the program last said it is in (OSC 7), once.
+    pub fn take_cwd(&mut self) -> Option<String> {
+        self.cwd.take()
     }
 }
 
@@ -324,9 +355,11 @@ mod tests {
         );
         assert_eq!(
             q(&mut s, b"\x1b[?1004$p"),
-            "\x1b[?1004;0$y",
-            "focus: not yet"
+            "\x1b[?1004;2$y",
+            "focus reports: supported, not set (W4)"
         );
+        assert_eq!(q(&mut s, b"\x1b[?1004h\x1b[?1004$p"), "\x1b[?1004;1$y");
+        assert_eq!(q(&mut s, b"\x1b[?1004l\x1b[?1004$p"), "\x1b[?1004;2$y");
         assert_eq!(q(&mut s, b"\x1b[4$p"), "\x1b[4;0$y", "ANSI modes");
         assert_eq!(q(&mut s, b"\x1b[?1;2004h\x1b[?2004$p"), "\x1b[?2004;1$y");
         assert_eq!(q(&mut s, b"\x1b[?1$p"), "\x1b[?1;1$y");
@@ -451,6 +484,32 @@ mod tests {
             let d = s.take_status().unwrap().unwrap();
             assert_eq!(d.state, status::State::Done, "cut at {cut}");
         }
+    }
+
+    #[test]
+    fn a_copy_longer_than_the_carry_arrives_whole_and_focus_reports_are_kept() {
+        // 9,000 bytes of text, 12,000 of base64, cut into three reads.
+        let mut stream = b"\x1b]52;c;".to_vec();
+        stream.extend(std::iter::repeat(*b"QUFB").take(3000).flatten());
+        stream.extend_from_slice(b"\x07\x1b]7;file:///tmp/work\x1b\\");
+        let mut s = Scanner::default();
+        for part in stream.chunks(5000) {
+            assert!(s.feed(part).is_empty(), "neither is answered");
+        }
+        assert_eq!(s.take_clipboard().map(|t| t.len()), Some(9000));
+        assert_eq!(s.take_clipboard(), None, "taken once");
+        assert_eq!(s.take_cwd().as_deref(), Some("/tmp/work"));
+        // A query never reaches the clipboard, and gets no reply.
+        assert!(s.feed(b"\x1b]52;c;?\x07").is_empty());
+        assert_eq!(s.take_clipboard(), None);
+        // ?1004 crosses in the packed key mode, bit 6.
+        s.feed(b"\x1b[?1004h");
+        assert!(s.key_mode().focus);
+        assert_eq!(s.key_mode().packed() & 0x40, 0x40);
+        s.feed(b"\x1b[?1004l");
+        assert!(!s.key_mode().focus);
+        s.feed(b"\x1b[?1004h\x1bc");
+        assert!(!s.key_mode().focus, "a reset ends it");
     }
 }
 

@@ -11,6 +11,18 @@
 
 /// Longest sequence carried from one chunk into the next.
 pub const CARRY_MAX: usize = 4096;
+/// Longest OSC 52 (clipboard text, `oscs.rs`) carried: its base64 at the
+/// most text it may set, and its `ESC ] 52 ; Pc ;` and terminator.
+pub const OSC52_CARRY_MAX: usize = crate::oscs::CLIPBOARD_MAX / 3 * 4 + 64;
+
+/// How much of a sequence that starts with `head` may be carried.
+fn carry_max(head: &[u8]) -> usize {
+    if head.starts_with(b"\x1b]52;") {
+        OSC52_CARRY_MAX
+    } else {
+        CARRY_MAX
+    }
+}
 
 /// A control sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,7 +147,8 @@ impl Tokenizer {
         let mut from = 0;
         if !self.carry.is_empty() {
             let had = self.carry.len();
-            let take = chunk.len().min(CARRY_MAX.saturating_sub(had));
+            let max = carry_max(&self.carry);
+            let take = chunk.len().min(max.saturating_sub(had));
             let mut joined = std::mem::take(&mut self.carry);
             joined.extend_from_slice(&chunk[..take]);
             match parse(&joined, 0) {
@@ -144,7 +157,7 @@ impl Tokenizer {
                     from = len - had;
                 }
                 Parsed::Skip(len) => from = len - had,
-                Parsed::Incomplete if take == chunk.len() && joined.len() < CARRY_MAX => {
+                Parsed::Incomplete if take == chunk.len() && joined.len() < max => {
                     self.carry = joined;
                     return;
                 }
@@ -163,7 +176,7 @@ impl Tokenizer {
                 }
                 Parsed::Skip(len) => i = at + len,
                 Parsed::Incomplete => {
-                    if chunk.len() - at < CARRY_MAX {
+                    if chunk.len() - at < carry_max(&chunk[at..]) {
                         self.carry = chunk[at..].to_vec();
                     }
                     return;
