@@ -50,6 +50,7 @@ The competitive landscape for the whole suite is in
 | Ctrl+Comma | settings; the sheet takes the mouse too: click a field, a switch or a choice, SAVE or CANCEL |
 | F1 | help: the keys |
 | Alt+Shift+Plus / Minus / D | split the focused pane right / down / along its longer side |
+| Alt+Shift+N | choose the new pane's shell (PowerShell, Command Prompt, Git Bash, WSL, ...), then split with it |
 | Alt+Arrow, click | move focus between panes |
 | Ctrl+Shift+Z | zoom the focused pane, and back |
 | Ctrl+Shift+J | show the pane of an atrium agent that needs you: waiting on a decision, finished, or failed |
@@ -92,6 +93,25 @@ gets no answer. A new split starts in the directory the focused pane's
 program last reported (OSC 7, as shells with integration and many prompts
 send), if it exists on this machine. A program that asks for focus reports
 (`?1004`) gets `CSI I` and `CSI O` as its pane gains and loses the focus.
+
+### WSL
+
+Set WSL as every pane's shell with `shell = wsl.exe` in the settings file
+(or the settings sheet), or open one WSL pane with Alt+Shift+N. A WSL pane
+starts in the Linux directory its pane last reported (`wsl.exe --cd`), for
+new splits and restored sessions alike, once bash reports it. Add this to
+`~/.bashrc` inside WSL: it reports the directory (OSC 7) and marks each
+prompt and its command's exit code (OSC 133), so jumping between commands,
+folding and selecting their output, and red marks for failures work too:
+
+```bash
+__foldwave_prompt() { printf '\e]133;D;%s\e\\\e]7;file://%s%s\e\\' "$?" "$HOSTNAME" "$PWD"; }
+PROMPT_COMMAND="__foldwave_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+PS1='\[\e]133;A\e\\\]'"$PS1"'\[\e]133;B\e\\\]'
+```
+
+The directory counts only if WSL's hostname is this machine's name, which
+is WSL's default.
 
 Claude Code's agent teams open as panes. Every pane carries `TMUX` and a
 `tmux.exe` on its PATH that is fwterm itself, so a lead's teammates split the

@@ -2623,6 +2623,23 @@ alone:
 | R2 | **Agents resume.** A pane that ran Claude Code comes back as `claude --resume <id>` in its directory. Open: how fwterm learns a pane's session id. `claude --continue` resumes a directory's latest conversation, which is wrong with two agents in one directory | a closed Claude Code pane resumes its own conversation |
 | R3 | **The old scrollback.** A restored pane shows its previous session's output above the new prompt, from the log already on disk, behind a divider | the previous output scrolls back in a restored pane |
 
+**Choosing a pane's shell, and WSL (built 2026-12-28, at the founder's
+ask).** Alt+Shift+N opens [`chooser.rs`](../crates/fwterm/src/chooser.rs):
+the shells `first_run::find_shells` finds, numbered, the default marked; a
+pick splits the focused pane along its longer side running that shell, and
+the plain split keys keep the default. A chosen shell is saved with the
+session (`shell <i> <command>`) and started again only if it is still one
+of the shells found, never an arbitrary program from the file. Where a
+pane starts is `restore::place`: a Windows directory that exists is the
+process's own; a Linux path with WSL becomes `wsl.exe --cd <path>` (in
+place of a leading `~`), checked first, since on Windows `/tmp` also names
+`D:\tmp` on the current drive (found on the founder's machine: the first
+cut started WSL in `/mnt/d/tmp`). The README gives a bash snippet for
+OSC 7 and OSC 133, run in WSL Ubuntu before it went in. Checked in a
+hidden window with posted keys: Alt+Shift+N then 5 split off a WSL pane
+saved as `shell 1 C:\Windows\System32\wsl.exe`; with its directory set
+to `/tmp`, the restored pane's bash prompt read `budde@MK-2:/tmp$`.
+
 *Limits of R1:* with several windows open, the last one written wins, and a
 second window opened while one is open restores the same layout. PowerShell
 does not report its directory unless its prompt sends OSC 7 (cmd's does, as

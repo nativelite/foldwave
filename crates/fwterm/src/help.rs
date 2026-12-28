@@ -26,6 +26,11 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     ("F1", "this help"),
     (
+        "Alt+Shift+N",
+        "choose the shell for a new pane (PowerShell, Command Prompt, Git Bash, \
+         WSL, ...) and split with it; the split keys above run the default",
+    ),
+    (
         "Ctrl+Shift+W",
         "close the focused pane (the last one closes the window)",
     ),

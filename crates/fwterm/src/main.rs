@@ -45,6 +45,8 @@ mod attention;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod blocks;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod chooser;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod cold;
 mod ctl;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -134,6 +136,7 @@ mod app {
     use crate::agents;
     use crate::altscreen;
     use crate::blocks;
+    use crate::chooser;
     use crate::cold;
     use crate::emu::Emu;
     use crate::fold;
@@ -2140,6 +2143,7 @@ keys:
                 .iter()
                 .map(|p| p.shared.cwd.lock().unwrap().clone())
                 .collect(),
+            shells: order.iter().map(|p| p.shell.clone()).collect(),
             layout: tree,
         };
         let text = saved.to_text();
@@ -2771,6 +2775,8 @@ keys:
         /// last followed.
         warmth: cold::Warmth,
         warmth_seq: u64,
+        /// The shell chosen for this pane (Alt+Shift+N), if not the default.
+        shell: Option<String>,
         /// Claude Code's teams (§8.7c, slice 4): the pane that spawned this
         /// one over the channel, the role it was given, its token, and the
         /// program it runs (a restarted host runs it again).
@@ -4079,6 +4085,9 @@ keys:
         /// Where the program starts: the directory the focused pane's
         /// program last named (OSC 7, W4), if it exists; else fwterm's own.
         cwd: Option<String>,
+        /// The shell chosen for it (Alt+Shift+N), as a command line, kept
+        /// so a restored session starts it again; `program` runs it.
+        shell: Option<String>,
     }
 
     /// Restarts a crashed host at most this often before its pane closes.
@@ -4165,9 +4174,14 @@ keys:
 
         fn spawn_as(&self, id: PaneId, rect: Rect, how: &SpawnAs) -> io::Result<Pane> {
             let args = self.args;
-            let program = self.program_for(how);
+            // In the directory asked for: the process's own, or WSL's
+            // `--cd` for a Linux path (`restore::place`).
+            let (program, cwd, placed) =
+                restore::place(self.program_for(how), how.cwd.as_deref(), &|d| {
+                    Path::new(d).is_dir()
+                });
+            let cwd = cwd.as_deref();
             let token = team::token();
-            let cwd = how.cwd.as_deref().filter(|d| Path::new(d).is_dir());
             let (rows, cols) = (rect.rows.max(1), rect.cols.max(1));
             let shared = Arc::new(Shared {
                 term: Mutex::new(Emu::Local({
@@ -4201,7 +4215,7 @@ keys:
                 status_seq: AtomicU64::new(0),
                 clipboard: Mutex::new(None),
                 // Where it starts, until its program says otherwise (OSC 7).
-                cwd: Mutex::new(cwd.map(str::to_string)),
+                cwd: Mutex::new(how.cwd.clone().filter(|_| placed)),
             });
             let (log, pane_dir) = match &self.logs.store {
                 // The pane host logs; this window only reads the logs.
@@ -4282,6 +4296,7 @@ keys:
                     status_seen: 0,
                     warmth: cold::Warmth::default(),
                     warmth_seq: 0,
+                    shell: how.shell.clone(),
                     parent: how.parent,
                     role: how.role.clone(),
                     token: token.clone(),
@@ -4324,6 +4339,7 @@ keys:
                 status_seen: 0,
                 warmth: cold::Warmth::default(),
                 warmth_seq: 0,
+                shell: how.shell.clone(),
                 parent: how.parent,
                 role: how.role.clone(),
                 token: token.clone(),
@@ -5464,14 +5480,14 @@ keys:
             .and_then(|t| restore::Saved::from_text(&t))
             .and_then(|s| {
                 let ids: Vec<PaneId> = (0..s.panes).collect();
-                Layout::from_text(&s.layout, &ids).map(|l| (ids, l, s.dirs, s.focus))
+                Layout::from_text(&s.layout, &ids).map(|l| (ids, l, s.dirs, s.shells, s.focus))
             });
-        let (ids, mut layout, dirs, first_focus) = match saved {
+        let (ids, mut layout, dirs, shells, first_focus) = match saved {
             Some(restored) => restored,
             None => {
                 let ids: Vec<PaneId> = (0..args.panes).collect();
                 let layout = Layout::grid(&ids);
-                (ids, layout, Vec::new(), 0)
+                (ids, layout, Vec::new(), Vec::new(), 0)
             }
         };
         let mut placement = place_panes(
@@ -5486,8 +5502,18 @@ keys:
             .panes
             .iter()
             .map(|&(id, rect)| {
+                // A chosen shell comes back only if this machine still has
+                // it: never an arbitrary program from the file.
+                let shell = shells.get(id).cloned().flatten().filter(|sh| {
+                    let var = |k: &str| std::env::var(k).ok();
+                    first_run::find_shells(&var, &|p: &Path| p.is_file())
+                        .iter()
+                        .any(|f| f.command == *sh)
+                });
                 let how = SpawnAs {
                     cwd: dirs.get(id).cloned().flatten(),
+                    program: shell.as_deref().map(first_run::split_command),
+                    shell,
                     ..SpawnAs::default()
                 };
                 spawner.spawn_as(id, rect, &how)
@@ -5551,6 +5577,10 @@ keys:
         // The help sheet (F1, or ? HELP in the strip); never open with the
         // settings sheet.
         let mut help_sheet: Option<help::Sheet> = None;
+        // The shell chooser (Alt+Shift+N), and a pick waiting to split.
+        let mut shell_chooser: Option<chooser::Chooser> = None;
+        let mut chosen_shell: Option<String> = None;
+        let mut split_now = false;
         // Decisions agents in the panes wait on (atrium's bus, design §8.7),
         // the ones already looked at with Ctrl+Shift+J, and each pane's root
         // process for the watcher to place atrium's under.
@@ -5778,6 +5808,14 @@ keys:
             events.clear();
             let wait_from = Instant::now();
             surface.window().wait(timeout, &mut events);
+            // A shell picked in the chooser: split as Alt+Shift+D does.
+            let split_shift = std::mem::take(&mut split_now);
+            if split_shift {
+                events.push(Event::SysKey {
+                    vk: 0x44,
+                    down: true,
+                });
+            }
             if std::mem::take(&mut close_asked) {
                 events.push(Event::CloseRequested);
             }
@@ -5929,6 +5967,7 @@ keys:
                                                 parent: Some(env.caller),
                                                 role,
                                                 cwd: None,
+                                                shell: None,
                                             };
                                             match spawner.spawn_as(id, rect, &how) {
                                                 Ok(p) => {
@@ -6172,6 +6211,39 @@ keys:
                             frame.damage_all();
                             sheet = None;
                         }
+                    }
+                    layout_dirty = true;
+                    continue;
+                }
+                // The shell chooser takes every key and click while open:
+                // the arrows and Enter, or a number, pick; Esc or a click
+                // closes it.
+                if let Some(c) = shell_chooser.as_mut() {
+                    use settings_ui::Key as K;
+                    let key = match *e {
+                        Event::Char('\r') => K::Enter,
+                        Event::Char('\u{1b}') => K::Esc,
+                        Event::Char(ch) => K::Char(ch),
+                        Event::Key {
+                            vk: 0x26,
+                            down: true,
+                        } => K::Up,
+                        Event::Key {
+                            vk: 0x28,
+                            down: true,
+                        } => K::Down,
+                        Event::Click(..) | Event::DoubleClick(..) => K::Esc,
+                        _ => continue,
+                    };
+                    match c.key(key) {
+                        Some(chooser::Outcome::Pick(cmd)) => {
+                            shell_chooser = None;
+                            chosen_shell = Some(cmd);
+                            split_now = true;
+                            surface.window().waker().wake();
+                        }
+                        Some(chooser::Outcome::Cancel) => shell_chooser = None,
+                        None => {}
                     }
                     layout_dirty = true;
                     continue;
@@ -6726,7 +6798,20 @@ keys:
                     }
                     Event::SysKey { vk, down: true } => {
                         drop_char = false;
-                        let shift = crate::plat::shift_down();
+                        let shift = split_shift || crate::plat::shift_down();
+                        // Alt+Shift+N: choose the new pane's shell.
+                        if vk == 0x4E && shift {
+                            let var = |k: &str| std::env::var(k).ok();
+                            let shells = first_run::find_shells(&var, &|p: &Path| p.is_file())
+                                .into_iter()
+                                .map(|s| (s.name.to_string(), s.command))
+                                .collect();
+                            shell_chooser =
+                                Some(chooser::Chooser::new(shells, &args.shell.join(" ")));
+                            help_sheet = None;
+                            layout_dirty = true;
+                            continue;
+                        }
                         let r = panes[fi].rect;
                         let dir = match vk {
                             // Alt+Shift+Plus / Minus / D: split the pane.
@@ -6787,11 +6872,14 @@ keys:
                                     .unwrap_or_default();
                                 // The new half starts where the focused
                                 // pane's program says it is (OSC 7, W4).
+                                let shell = chosen_shell.take();
                                 let how = SpawnAs {
                                     cwd: panes
                                         .iter()
                                         .find(|p| p.id == focus)
                                         .and_then(|p| p.shared.cwd.lock().unwrap().clone()),
+                                    program: shell.as_deref().map(first_run::split_command),
+                                    shell,
                                     ..SpawnAs::default()
                                 };
                                 match spawner.spawn_as(id, rect, &how) {
@@ -7672,6 +7760,13 @@ keys:
             if let Some(form) = &sheet {
                 let (top, left, w, h) = sheet_rect(grid_rows, grid_cols);
                 let cells = settings_ui::render(form, w, h);
+                draw_sheet(&cells, top, left, &mut frame, &mut pen);
+                drew = true;
+            }
+            // The shell chooser, the same way.
+            if let Some(c) = &shell_chooser {
+                let (top, left, w, h_rows) = sheet_rect(grid_rows, grid_cols);
+                let cells = c.render(w, h_rows);
                 draw_sheet(&cells, top, left, &mut frame, &mut pen);
                 drew = true;
             }
