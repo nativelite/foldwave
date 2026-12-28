@@ -76,6 +76,8 @@ mod keys;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod layout;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod links;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod logstore;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod mouse;
@@ -133,6 +135,7 @@ mod app {
     use crate::help;
     use crate::hostlines;
     use crate::icon;
+    use crate::links;
     use crate::wire;
 
     mod host;
@@ -3103,6 +3106,46 @@ keys:
                 },
                 log,
             })
+        }
+
+        /// The web link under `at`, if any (`links.rs`, design §8.7d W4):
+        /// its row with up to `links::MAX_ROWS` - 1 rows on either side, so
+        /// a link wrapped across rows is whole.
+        fn link_at(&self, at: Point) -> Option<String> {
+            let span = links::MAX_ROWS as u64 - 1;
+            let from = at.line.saturating_sub(span);
+            let chars = |cells: Vec<(char, bool)>| -> Vec<char> {
+                cells.into_iter().map(|(c, _)| c).collect()
+            };
+            // Each line of the span, `None` where it is not held.
+            let held: Vec<Option<Vec<char>>> = match &self.deep {
+                Some(d) => {
+                    let screen = d.term.screen();
+                    (from..=at.line + span)
+                        .map(|l| {
+                            (l < screen.rows() as u64)
+                                .then(|| chars(screen_row(screen, l as usize)))
+                        })
+                        .collect()
+                }
+                None => {
+                    let term = self.shared.term.lock().unwrap();
+                    let none = HashMap::new();
+                    (from..=at.line + span)
+                        .map(|l| Self::line_chars(&term, l, &none).map(chars))
+                        .collect()
+                }
+            };
+            // The unbroken run of held lines around the clicked one.
+            let at_i = (at.line - from) as usize;
+            held.get(at_i)?.as_ref()?;
+            let first = (0..at_i)
+                .rev()
+                .take_while(|&i| held[i].is_some())
+                .last()
+                .unwrap_or(at_i);
+            let rows: Vec<Vec<char>> = held[first..].iter().map_while(|r| r.clone()).collect();
+            links::url_at(&rows, at_i - first, at.col)
         }
 
         /// Whether the pane has any cells to draw.
@@ -6713,6 +6756,17 @@ keys:
                             if let Some((pane, at)) =
                                 pane.and_then(|p| Some((p, p.point(x, y, m)?)))
                             {
+                                // Ctrl+click on a web link opens it (W4);
+                                // with Shift too while the program takes
+                                // the mouse, as Shift is foldwave's there.
+                                if crate::plat::ctrl_down() {
+                                    if let Some(url) = pane.link_at(at) {
+                                        if let Err(err) = crate::plat::open_link(&url) {
+                                            say!("fwterm: could not open {url}: {err}");
+                                        }
+                                        continue;
+                                    }
+                                }
                                 if matches!(*e, Event::DoubleClick(..)) {
                                     selection = pane.word_at(at).map(|s| (id, s));
                                     pane.shared.pending.store(true, Ordering::Release);

@@ -39,9 +39,9 @@ mod window;
 mod xdg_decoration;
 
 pub use window::{
-    alt_down, announce_environment_change, ctrl_down, display_refresh_hz, raise_thread_priority,
-    shift_down, write_parent_console, CpuPresenter, Cursor, Edge, Event, GpuFrames,
-    TaskbarProgress, Waker, Window,
+    alt_down, announce_environment_change, ctrl_down, display_refresh_hz, open_link,
+    raise_thread_priority, shift_down, write_parent_console, CpuPresenter, Cursor, Edge, Event,
+    GpuFrames, TaskbarProgress, Waker, Window,
 };
 
 #[cfg(test)]

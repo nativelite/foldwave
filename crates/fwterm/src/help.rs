@@ -66,6 +66,11 @@ pub const KEYS: &[(&str, &str)] = &[
          foldwave's)",
     ),
     (
+        "Ctrl+click",
+        "open the web link (http, https) under the pointer in the browser; \
+         Ctrl+Shift+click while a program has the mouse",
+    ),
+    (
         "Ctrl+Shift+C",
         "copy the selection (Ctrl+C too while there is one; otherwise Ctrl+C \
          goes to the program)",

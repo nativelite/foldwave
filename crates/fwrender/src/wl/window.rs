@@ -1745,6 +1745,28 @@ pub fn ctrl_down() -> bool {
     MODS.load(Ordering::Relaxed) & keys::MOD_CTRL != 0
 }
 
+/// Opens an `http://` or `https://` link in the user's browser, through the
+/// desktop's `xdg-open`. Any other scheme is refused here too, so no caller
+/// can start a program or open a file through it.
+pub fn open_link(url: &str) -> io::Result<()> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a web link",
+        ));
+    }
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|mut child| {
+            // Reaped off the window's thread, so it leaves no zombie.
+            std::thread::spawn(move || child.wait());
+        })
+}
+
 /// Whether Alt is down, as [`shift_down`].
 pub fn alt_down() -> bool {
     MODS.load(Ordering::Relaxed) & keys::MOD_ALT != 0

@@ -57,6 +57,7 @@ The competitive landscape for the whole suite is in
 | Ctrl+Shift+F | search every pane's log, and earlier sessions' |
 | Ctrl+Up / Ctrl+Down | jump between commands' prompts |
 | Ctrl+Shift+O | select a command's output |
+| Ctrl+click | open the web link (http, https) under the pointer; Ctrl+Shift+click while a program has the mouse |
 | Ctrl+Shift+[ / ] | fold a command's output, unfold it |
 
 While a program asks for the mouse (atrium with Ctrl+A m, vim, htop), clicks

@@ -575,7 +575,19 @@ extern "system" {
     pub fn DragQueryFileW(drop: Handle, index: u32, file: *mut u16, cch: u32) -> u32;
     pub fn DragQueryPoint(drop: Handle, point: *mut Point) -> Bool;
     pub fn DragFinish(drop: Handle);
+    /// Opens `file` with its handler; above 32 on success.
+    pub fn ShellExecuteW(
+        hwnd: Hwnd,
+        op: *const u16,
+        file: *const u16,
+        params: *const u16,
+        dir: *const u16,
+        show: i32,
+    ) -> Handle;
 }
+
+/// `SW_SHOWNORMAL`.
+pub const SW_SHOWNORMAL: i32 = 1;
 
 /// Files were dropped on a window that accepts them (`DragAcceptFiles`);
 /// `wparam` is the `HDROP`, released with `DragFinish`.

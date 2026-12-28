@@ -2366,6 +2366,24 @@ others); whether Claude Code then drops its title glyph (the research pass's
 claim). OSC 9;4 is not mapped onto the records, which the specification
 allows.
 
+**W4 is split in two.** OSC 8 needs a link on each cell, and the cell is
+ansi-rs's (`Cell { ch, style, width }`), which atrium, fwbench and fwbisect
+also build; vterm drops OSC 8 today, and the wire sends rows as style runs.
+So the plain links come first, in fwterm alone, and OSC 8 follows with the
+engine change and its dependents listed (W4b).
+
+**W4a, built 2026-12-27: plain links.** [`links.rs`](../crates/fwterm/src/links.rs)
+finds the `http://` or `https://` URL under the pointer: sentence
+punctuation and an unmatched closing bracket after it are left out, and a URL
+that touches a row's last column continues on the next row (the rows do not
+say which lines wrapped), up to 8 rows. Ctrl+click opens it; Ctrl+Shift+click
+while the program has the mouse, as Shift is foldwave's there.
+`fwrender::{win,wl}::open_link` opens it with `ShellExecuteW` or `xdg-open`
+and refuses any other scheme, so a click can start a browser and nothing
+else. Tested: the finder's unit tests. *Not checked:* in a window (a real
+Ctrl+click opens a browser on the founder's machine, so it waits for the
+founder); no underline or hand pointer on hover yet.
+
 **After W1-W4 (proposals, not ordered).**
 - *An unread queue.* A ring on each pane with something unread (a 7501
   status, OSC 9, the bell) and one key for the newest, as cmux has.

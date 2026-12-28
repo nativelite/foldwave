@@ -1349,6 +1349,40 @@ pub fn alt_down() -> bool {
     MODIFIERS.load(Ordering::Relaxed) & 4 != 0
 }
 
+/// Opens an `http://` or `https://` link in the user's browser
+/// (`ShellExecuteW`, the shell's `open`). Any other scheme is refused here
+/// too, so no caller can start a program or open a file through it.
+pub fn open_link(url: &str) -> io::Result<()> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a web link",
+        ));
+    }
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (op, file) = (wide("open"), wide(url));
+    // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call;
+    // the other pointers may be null.
+    let r = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if r as usize > 32 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "ShellExecuteW returned {}",
+            r as usize
+        )))
+    }
+}
+
 /// Whether a Ctrl key was down (as [`shift_down`]). Note
 /// that AltGr reports as Ctrl+Alt.
 pub fn ctrl_down() -> bool {
